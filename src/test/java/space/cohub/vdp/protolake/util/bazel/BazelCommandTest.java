@@ -199,6 +199,12 @@ class BazelCommandTest {
         bazel.runWithResult(dir, "build", "--aspects=//tools:a.bzl%a", "--", "//b:b");
         bazel.runWithOutput(dir, "info", "bazel-bin");
         bazel.runWithOutput(dir, "query", "//...");
+        // A token only in the caller's variables (the publish phase's environment) reaches Bazel too.
+        BazelCommand callerOnly = bazel(Map.of());
+        callerOnly.bazelCommand = script.toString();
+        callerOnly.runWithOutput(dir, new HashMap<>(Map.of("NPM_REGISTRY_TOKEN", MARKER)), "run", "//b:publish_b_to_npm");
+        callerOnly.runWithOutput(dir, new HashMap<>(Map.of("MAVEN_USER", "oauth2accesstoken")), "run",
+                "//b:publish_b_to_npm");
 
         List<List<String>> calls = new ArrayList<>();
         List<String> current = new ArrayList<>();
@@ -216,6 +222,8 @@ class BazelCommandTest {
                 List.of("run", "--nokeep_going", "//b:publish_b_to_pypi", NO_UPLOAD),
                 List.of("build", "--aspects=//tools:a.bzl%a", NO_UPLOAD, "--", "//b:b"),
                 List.of("info", "bazel-bin"),
-                List.of("query", "//..."));
+                List.of("query", "//..."),
+                List.of("run", "//b:publish_b_to_npm", NO_UPLOAD),
+                List.of("run", "//b:publish_b_to_npm"));
     }
 }

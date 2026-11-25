@@ -436,33 +436,37 @@ class BazelConfigSelectionTest {
      * One state of the plan's use-follows-the-grant table as the runner meets it: the selection a
      * job hands over, the bucket of the lake's rendered file (null: no file; "two": an address
      * that cannot be read), the bucket handed over as the warning shows it (null: none named),
-     * how the warning describes the file, and the selection that clears it over the engine's
-     * file for its bucket.
+     * how the warning describes the file, the cause it gives, and the selection that clears it
+     * over the engine's file for its bucket.
      */
     record ChangedNameState(String name, String selection, String fileBucket, String handed, String file,
-                            String clearedBy) {
+                            String cause, String clearedBy) {
     }
+
+    private static final String CHANGED = "the bucket it names is not the one the lake's rendered file names.";
 
     @Test
     void rf8_eachChangedNameState_passesNoConfigurationAndNoLine_andAFileForItsBucketPassesItWithItsLine()
             throws IOException {
         List<ChangedNameState> states = List.of(
                 new ChangedNameState("changed name, the apply first", WRITE + "@new-cache", "old-cache", "new-cache",
-                        "names old-cache", WRITE + "@new-cache"),
+                        "names old-cache", CHANGED, WRITE + "@new-cache"),
                 new ChangedNameState("changed name, the merge first", READ + "@old-cache", "new-cache", "old-cache",
-                        "names new-cache", READ + "@old-cache"),
+                        "names new-cache", CHANGED, READ + "@old-cache"),
                 new ChangedNameState("changed name, the merge first, a writer", WRITE + "@old-cache", "new-cache",
-                        "old-cache", "names new-cache", WRITE + "@old-cache"),
+                        "old-cache", "names new-cache", CHANGED, WRITE + "@old-cache"),
                 new ChangedNameState("an empty bucket", WRITE + "@", "b-cache", "<empty>", "names b-cache",
-                        WRITE + "@b-cache"),
+                        "the bucket it names is empty.", WRITE + "@b-cache"),
                 new ChangedNameState("the write name with no bucket", WRITE, "b-cache", null, "names b-cache",
-                        WRITE + "@b-cache"),
+                        WRITE + " is passed only in a selection that names a bucket", WRITE + "@b-cache"),
                 new ChangedNameState("the file missing", READ + "@b-cache", null, "b-cache", "is not in the lake",
+                        "the lake does not define " + READ + ": .bazelrc.cohub-cache is not in the lake.",
                         READ + "@b-cache"),
                 new ChangedNameState("the file missing, a writer", WRITE + "@b-cache", null, "b-cache",
-                        "is not in the lake", WRITE + "@b-cache"),
+                        "is not in the lake", "the lake does not define ", WRITE + "@b-cache"),
                 new ChangedNameState("an address that cannot be read", READ + "@b-cache", "two", "b-cache",
-                        "names no bucket the runner can read", READ + "@b-cache"));
+                        "names no bucket the runner can read",
+                        "the lake's rendered file names no bucket the runner can read.", READ + "@b-cache"));
         for (ChangedNameState state : states) {
             for (Map<String, String> environment : List.of(Map.<String, String>of(), Map.of("REGISTRY_TOKEN", MARKER))) {
                 String why = state.name() + " " + environment.keySet();
@@ -475,7 +479,8 @@ class BazelConfigSelectionTest {
                 assertThat(result.options()).as(why).isEmpty();
                 assertThat(result.line()).as(why).isNull();
                 String warning = result.warnings().get(result.warnings().size() - 1);
-                assertThat(warning).as(why).contains("building without the project's Bazel cache");
+                assertThat(warning).as(why).contains("building without the project's Bazel cache")
+                        .contains(state.cause());
                 if (state.handed() == null) {
                     assertThat(warning).as(why).contains("names none (.bazelrc.cohub-cache " + state.file() + ")");
                 } else {
