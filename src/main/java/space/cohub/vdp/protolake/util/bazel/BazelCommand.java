@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -17,9 +18,14 @@ import java.util.Optional;
 
 /**
  * Wrapper for executing Bazel commands.
- * 
+ *
  * Provides a type-safe interface for Bazel operations with proper error handling
  * and timeout management.
+ *
+ * <p>Every Bazel invocation ProtoLake makes passes through here, so this is where a build that
+ * carries a registry token is kept from uploading to a remote cache
+ * ({@link ForwardedRegistryTokens}): an invocation that can build ends its options with the
+ * no-upload option while either token reaches Bazel, and the log says so by variable name.
  */
 @ApplicationScoped
 public class BazelCommand {
@@ -35,10 +41,16 @@ public class BazelCommand {
     Optional<String> startupOptions;
 
     /**
+     * The environment a Bazel process inherits from this one (ProcessBuilder's default), which the
+     * forwarded registry tokens are read from; a caller's extra variables are added to it.
+     */
+    protected Map<String, String> environment = System.getenv();
+
+    /**
      * Runs a bazel command with the given arguments.
      */
     public void run(Path workingDir, String... args) throws IOException {
-        List<String> command = buildCommand(args);
+        List<String> command = buildCommand(null, args);
         executeCommand(workingDir, command, null, null);
     }
 
@@ -46,7 +58,7 @@ public class BazelCommand {
      * Runs a bazel command and returns the output.
      */
     public String runWithOutput(Path workingDir, String... args) throws IOException {
-        List<String> command = buildCommand(args);
+        List<String> command = buildCommand(null, args);
         return executeCommandWithOutput(workingDir, command, null);
     }
 
@@ -54,7 +66,7 @@ public class BazelCommand {
      * Runs a bazel command with additional environment variables and returns the output.
      */
     public String runWithOutput(Path workingDir, Map<String, String> env, String... args) throws IOException {
-        List<String> command = buildCommand(args);
+        List<String> command = buildCommand(env, args);
         return executeCommandWithOutput(workingDir, command, env);
     }
 
@@ -79,17 +91,17 @@ public class BazelCommand {
      * Runs a bazel command and returns the result (output + exit code) without throwing on non-zero exit.
      */
     public CommandResult runWithResult(Path workingDir, String... args) throws IOException {
-        List<String> command = buildCommand(args);
+        List<String> command = buildCommand(null, args);
         return executeCommandWithResult(workingDir, command, null);
     }
 
     /**
      * Builds the full command with bazel executable and startup options.
      */
-    private List<String> buildCommand(String... args) {
+    private List<String> buildCommand(Map<String, String> env, String... args) {
         List<String> command = new ArrayList<>();
         command.add(bazelCommand);
-        
+
         // Add startup options if configured
         if (startupOptions.isPresent() && !startupOptions.get().isEmpty()) {
             for (String option : startupOptions.get().split(" ")) {
@@ -98,13 +110,27 @@ public class BazelCommand {
                 }
             }
         }
-        
-        // Add the actual command arguments
-        for (String arg : args) {
-            command.add(arg);
-        }
-        
+
+        command.addAll(arguments(env, args));
         return command;
+    }
+
+    /**
+     * The arguments after the startup options: {@code args}, ended by
+     * {@link ForwardedRegistryTokens#NO_UPLOAD} when the command can build and a registry token
+     * reaches Bazel through {@link #environment} or {@code env}, with the report logged.
+     */
+    protected List<String> arguments(Map<String, String> env, String... args) {
+        List<String> given = Arrays.asList(args);
+        if (!ForwardedRegistryTokens.canBuild(given)) {
+            return given;
+        }
+        List<String> forwarded = ForwardedRegistryTokens.forwarded(environment, env);
+        if (forwarded.isEmpty()) {
+            return given;
+        }
+        LOG.warn(ForwardedRegistryTokens.report(ForwardedRegistryTokens.command(given), forwarded));
+        return ForwardedRegistryTokens.withNoUpload(given);
     }
 
     /**

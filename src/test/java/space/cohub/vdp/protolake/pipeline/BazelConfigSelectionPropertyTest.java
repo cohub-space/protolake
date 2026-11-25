@@ -22,7 +22,10 @@ import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.WRITE;
  * <p>Seeded: each run logs its seed; {@code -Dprotolake.property.seed=<n>} repeats one. The
  * domain is the bucket names Google's rules allow, which the engine's name check accepts, and
  * the upper-case letters that check also admits; a name and its prefix; names that differ in one
- * character; the read and the write configuration.
+ * character; the read and the write configuration; no registry token, either one or both, set to
+ * a value or empty (the write configuration then passes as the read one, held to the same
+ * bucket). A passed configuration comes with the selection line naming it and the file's bucket;
+ * a configuration left out comes with none.
  */
 class BazelConfigSelectionPropertyTest {
 
@@ -87,6 +90,21 @@ class BazelConfigSelectionPropertyTest {
         return lake;
     }
 
+    /** No registry token, either one, or both; a forwarded token set to a value or to the empty string. */
+    static Map<String, String> forwardingState(Random random) {
+        String value = random.nextBoolean() ? "" : "token-" + random.nextInt(1000);
+        switch (random.nextInt(4)) {
+            case 0:
+                return Map.of();
+            case 1:
+                return Map.of("REGISTRY_TOKEN", value);
+            case 2:
+                return Map.of("NPM_REGISTRY_TOKEN", value);
+            default:
+                return Map.of("REGISTRY_TOKEN", value, "NPM_REGISTRY_TOKEN", value);
+        }
+    }
+
     @Test
     void aNamedSelectionIsPassedExactlyWhenItNamesTheFilesBucket() throws IOException {
         long seed = seed();
@@ -96,18 +114,28 @@ class BazelConfigSelectionPropertyTest {
             String fileBucket = bucketName(random);
             String handed = beside(fileBucket, random);
             String name = random.nextBoolean() ? READ : WRITE;
+            Map<String, String> environment = forwardingState(random);
             Path lake = lake(i, BazelConfigSelectionTest.rendered(fileBucket));
 
-            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, Map.of());
+            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, environment);
 
-            String why = "seed " + seed + ", case " + i + ": " + name + "@" + handed + " over a file for " + fileBucket;
+            String why = "seed " + seed + ", case " + i + ": " + name + "@" + handed + " over a file for " + fileBucket
+                    + " with " + environment.keySet();
+            // A forwarded token turns the write configuration into the read one; RF8 holds either way.
+            boolean downgraded = name.equals(WRITE) && !environment.isEmpty();
+            String config = downgraded ? READ : name;
             if (handed.equals(fileBucket)) {
                 equal++;
-                assertThat(result.options()).as(why).isEqualTo(BazelConfigSelectionTest.passed(name, fileBucket));
-                assertThat(result.warnings()).as(why).isEmpty();
+                assertThat(result.options()).as(why).isEqualTo(BazelConfigSelectionTest.passed(config, fileBucket));
+                assertThat(result.warnings()).as(why).hasSize(downgraded ? 1 : 0);
+                // The selection line names the configuration passed and the file's bucket, and only those.
+                assertThat(result.line()).as(why)
+                        .isEqualTo(BazelConfigSelectionTest.line(name + "@" + handed, config, fileBucket));
             } else {
                 assertThat(result.options()).as(why).isEmpty();
-                assertThat(result.warnings()).as(why).singleElement().asString()
+                assertThat(result.line()).as(why).isNull();
+                assertThat(result.warnings()).as(why).hasSize(downgraded ? 2 : 1);
+                assertThat(result.warnings().get(result.warnings().size() - 1)).as(why)
                         .contains("The bucket handed over is " + handed + ";")
                         .contains(".bazelrc.cohub-cache names " + fileBucket + ".");
             }
@@ -171,15 +199,19 @@ class BazelConfigSelectionPropertyTest {
                 }
             }
             Path lake = lake(i, fileContent);
-            String why = "seed " + seed + ", case " + i + " (" + kind + "): " + name + "@" + handed;
-            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, Map.of());
+            Map<String, String> environment = forwardingState(random);
+            String why = "seed " + seed + ", case " + i + " (" + kind + "): " + name + "@" + handed + " with "
+                    + environment.keySet();
+            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, environment);
             assertThat(result.options()).as(why).isEmpty();
+            assertThat(result.line()).as(why).isNull();
 
             // The same selection over the engine's file for that bucket is passed, so what left the
             // cache out above is the bad part alone.
             Files.writeString(lake.resolve(".bazelrc.cohub-cache"), BazelConfigSelectionTest.rendered(bucket));
-            assertThat(BazelConfigSelection.select(name + "@" + bucket, lake, Map.of()).options()).as(why)
-                    .isEqualTo(BazelConfigSelectionTest.passed(name, bucket));
+            String config = name.equals(WRITE) && !environment.isEmpty() ? READ : name;
+            assertThat(BazelConfigSelection.select(name + "@" + bucket, lake, environment).options()).as(why)
+                    .isEqualTo(BazelConfigSelectionTest.passed(config, bucket));
         }
     }
 }

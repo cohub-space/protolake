@@ -13,9 +13,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import space.cohub.vdp.protolake.util.bazel.ForwardedRegistryTokens;
+
 /**
- * Turns {@code PROTOLAKE_BAZEL_CONFIG} into the Bazel options a lake's build passes, and the
- * warnings that say what was left out and why.
+ * Turns {@code PROTOLAKE_BAZEL_CONFIG} into the Bazel options a lake's build passes, the
+ * warnings that say what was left out and why, and, when a project-cache configuration is
+ * passed, the one line that names it and the bucket it was matched to ({@link #selectionLine}).
  *
  * <p>The value names one configuration. {@code remote} and {@code local} pass as they always
  * have. {@code ci} passes only when lake.yaml configures a remote cache, since only then does
@@ -57,9 +60,6 @@ final class BazelConfigSelection {
             "try-import %workspace%/" + PROJECT_CACHE_FILE,
             "import %workspace%/" + PROJECT_CACHE_FILE);
 
-    /** The registry tokens ProtoLake's .bazelrc template forwards to every action ({@code --action_env}). */
-    static final List<String> FORWARDED_REGISTRY_TOKENS = List.of("REGISTRY_TOKEN", "NPM_REGISTRY_TOKEN");
-
     static final String GCS_ADDRESS_PREFIX = "https://storage.googleapis.com/";
 
     private static final Set<String> TODAYS_CONFIGS = Set.of("ci", "remote", "local");
@@ -77,8 +77,16 @@ final class BazelConfigSelection {
     private BazelConfigSelection() {
     }
 
-    /** The options to pass to Bazel, and the warnings to show; neither ever holds a token's value. */
-    record Result(List<String> options, List<String> warnings) {
+    /**
+     * The options to pass to Bazel, the warnings to show, and the selection line a build logs when
+     * the options pass a project-cache configuration (null otherwise); none ever holds a token's
+     * value.
+     */
+    record Result(List<String> options, List<String> warnings, String line) {
+
+        Result(List<String> options, List<String> warnings) {
+            this(options, warnings, null);
+        }
     }
 
     /**
@@ -139,10 +147,11 @@ final class BazelConfigSelection {
 
         String config = name;
         if (WRITE.equals(name)) {
-            List<String> tokens = FORWARDED_REGISTRY_TOKENS.stream().filter(environment::containsKey).toList();
+            List<String> tokens = ForwardedRegistryTokens.forwarded(environment, null);
             // RF6, protective: a token forwarded to Bazel's actions becomes part of what the cache
-            // stores, so a build that carries one reads the cache and never writes it. The
-            // variable is named; its value never is.
+            // stores, so a build that carries one selects the read configuration (and BazelCommand
+            // turns off its upload of locally run results whatever it selects). The variable is
+            // named; its value never is.
             if (!tokens.isEmpty()) {
                 config = READ;
                 warnings.add(VARIABLE + "=" + selection + ": " + String.join(" and ", tokens)
@@ -166,7 +175,7 @@ final class BazelConfigSelection {
         }
         if (bucket == null) {
             // A developer's selection names no bucket, so nothing is compared for it.
-            return new Result(List.of("--config=" + config), warnings);
+            return new Result(List.of("--config=" + config), warnings, selectionLine(selection, config, null));
         }
 
         // RF8, protective: a selection that names a bucket is passed only when the rendered
@@ -190,7 +199,23 @@ final class BazelConfigSelection {
             return new Result(List.of(), warnings);
         }
         return new Result(List.of("--config=" + config, "--remote_cache=" + GCS_ADDRESS_PREFIX + bucket),
-                warnings);
+                warnings, selectionLine(selection, config, bucket));
+    }
+
+    /**
+     * The line a build logs when it passes a project-cache configuration: the selection as handed
+     * over, then {@code project cache config=<name> bucket=<bucket> (}, where the name is the one
+     * passed (after the write-to-read change) and the bucket the one matched to the rendered
+     * file's address, or {@code <not compared>} for a selection that names none. Its form is kept
+     * stable for a log search; it holds no token, credential, address or header.
+     */
+    static String selectionLine(String selection, String config, String matchedBucket) {
+        return VARIABLE + "=" + selection + ": project cache config=" + config + " bucket="
+                + (matchedBucket == null
+                        ? "<not compared> (the selection names no bucket, so the build reads the bucket "
+                                + PROJECT_CACHE_FILE + " names, unchecked)"
+                        : matchedBucket + " (the bucket handed over, matched to the address in "
+                                + PROJECT_CACHE_FILE + ")");
     }
 
     /** Why the lake does not define {@code config}, or null when it does. */

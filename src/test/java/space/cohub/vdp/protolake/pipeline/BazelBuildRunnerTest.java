@@ -3,7 +3,9 @@ package space.cohub.vdp.protolake.pipeline;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import protolake.v1.BuildOperationMetadata;
+import protolake.v1.InstallLocalConfig;
 import space.cohub.vdp.protolake.util.bazel.BazelCommand;
+import space.cohub.vdp.protolake.util.bazel.ForwardedRegistryTokens;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -24,7 +26,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Maven publish-target selection by mode: local installs run the {@code _local}
  * twin ({@code <version>-local} coordinates) so they can never squat the
  * release coordinates; remote registries run the plain target. And what a
- * build passes Bazel for PROTOLAKE_BAZEL_CONFIG, with the lines it logs.
+ * build passes Bazel for PROTOLAKE_BAZEL_CONFIG, with the lines it logs: the
+ * selection line for a project-cache configuration, and, on every invocation
+ * that can build while a registry token is forwarded, the no-upload option
+ * last and the report that names the variables (RF6).
  */
 class BazelBuildRunnerTest {
 
@@ -33,20 +38,49 @@ class BazelBuildRunnerTest {
     @TempDir
     Path dir;
 
-    /** Records each command instead of running Bazel, and answers as a build that succeeded. */
+    /**
+     * Records each command instead of running Bazel, as BazelCommand would pass it (its arguments,
+     * with the no-upload option where a registry token reaches Bazel), and answers as a build that
+     * succeeded: a query with {@link #queryOutput}, info with a bazel-bin path.
+     */
     static final class RecordingBazel extends BazelCommand {
         final List<List<String>> commands = new ArrayList<>();
+        String queryOutput = "";
+        String failingTarget; // a run of this target fails, after it is recorded
+
+        /** The environment Bazel would inherit; the runner's own in these tests. */
+        void inherit(Map<String, String> environment) {
+            this.environment = environment;
+        }
 
         @Override
         public CommandResult runWithResult(Path workingDir, String... args) {
-            commands.add(List.of(args));
+            commands.add(arguments(null, args));
             return new CommandResult("INFO: Build completed successfully", 0);
         }
 
         @Override
-        public String runWithOutput(Path workingDir, String... args) {
-            commands.add(List.of(args));
-            return "/home/protolake/.cache/bazel/execroot/_main/bazel-out/k8-fastbuild/bin\n";
+        public String runWithOutput(Path workingDir, String... args) throws IOException {
+            return runWithOutput(workingDir, (Map<String, String>) null, args);
+        }
+
+        @Override
+        public String runWithOutput(Path workingDir, Map<String, String> env, String... args) throws IOException {
+            List<String> command = arguments(env, args);
+            commands.add(command);
+            if (failingTarget != null && command.contains(failingTarget)) {
+                throw new IOException("Bazel command failed with exit code 1");
+            }
+            if (command.get(0).equals("query")) {
+                return queryOutput;
+            }
+            return command.get(0).equals("info")
+                    ? "/home/protolake/.cache/bazel/execroot/_main/bazel-out/k8-fastbuild/bin\n" : "";
+        }
+
+        @Override
+        public void run(Path workingDir, String... args) {
+            commands.add(arguments(null, args));
         }
     }
 
@@ -96,11 +130,12 @@ class BazelBuildRunnerTest {
         return lake;
     }
 
-    private static BazelBuildRunner runner(RecordingBazel bazel, Map<String, String> environment) {
+    static BazelBuildRunner runner(RecordingBazel bazel, Map<String, String> environment) {
         BazelBuildRunner runner = new BazelBuildRunner();
         runner.bazelCommand = bazel;
         runner.defaultBazelOptions = "--jobs=4";
         runner.environment = environment;
+        bazel.inherit(environment);
         return runner;
     }
 
@@ -160,6 +195,238 @@ class BazelBuildRunnerTest {
                     || arg.startsWith("--remote_cache"));
             assertThat(lines).as(selection).anyMatch(line -> line.startsWith("WARN")
                     && line.contains("PROTOLAKE_BAZEL_CONFIG=" + selection + ": building without"));
+        }
+    }
+
+    // --- RF6: the no-upload option on every invocation that can build, for every selection ---
+
+    private static final List<String> SELECTIONS = Arrays.asList(null, "ci", "remote", "local", "cohub-cache",
+            "cohub-cache@b-cache", "cohub-cache-write", "cohub-cache-write@b-cache");
+
+    private static final List<Map<String, String>> TOKEN_STATES = List.of(
+            Map.of("REGISTRY_TOKEN", MARKER),
+            Map.of("NPM_REGISTRY_TOKEN", MARKER),
+            Map.of("REGISTRY_TOKEN", MARKER, "NPM_REGISTRY_TOKEN", MARKER));
+
+    private static final String REPORT = "Remote cache upload of locally run results is off for this bazel ";
+
+    /** A lake that defines every selection: the engine's file for b-cache, and ci from lake.yaml. */
+    private Path definedLake() throws IOException {
+        Path lake = lake("b-cache");
+        Files.writeString(lake.resolve(".bazelrc.remote-cache"), "build:ci --remote_cache=https://cache.example.com\n"
+                + "build:ci --remote_upload_local_results=true\n");
+        return lake;
+    }
+
+    private static Map<String, String> environment(String selection, Map<String, String> tokens) {
+        Map<String, String> environment = new java.util.HashMap<>(tokens);
+        if (selection != null) {
+            environment.put("PROTOLAKE_BAZEL_CONFIG", selection);
+        }
+        return environment;
+    }
+
+    /** Every invocation of one publish: the build, info, the aspect build, the publish query and its runs. */
+    private static List<String> publishAll(BazelBuildRunner runner, RecordingBazel bazel, Path lake) throws IOException {
+        bazel.queryOutput = "Loading: 0 packages loaded\n" + MAVEN + "\n" + MAVEN_LOCAL + "\n" + PYPI + "\n"
+                + "//tools:publish_to_pypi\n";
+        return logged(() -> {
+            runner.buildTarget(lake, ".", BuildOperationMetadata.getDefaultInstance());
+            runner.bazelBin(lake, BuildOperationMetadata.getDefaultInstance());
+            runner.buildAspect(lake, "//tools:api_specs.bzl%api_specs", "api_specs", List.of("//cohub/vdp:vdp"),
+                    BuildOperationMetadata.getDefaultInstance());
+            runner.publishLocal(lake, ".", BuildOperationMetadata.getDefaultInstance(),
+                    InstallLocalConfig.getDefaultInstance());
+        });
+    }
+
+    private static boolean builds(List<String> command) {
+        return command.get(0).equals("build") || command.get(0).equals("run");
+    }
+
+    /** Where Bazel's options end: the first "--", or the end of the command. */
+    private static int optionsEnd(List<String> command) {
+        int end = command.indexOf("--");
+        return end < 0 ? command.size() : end;
+    }
+
+    /** The --config and --remote_cache options a command passes. */
+    private static List<String> selected(List<String> command) {
+        return command.stream().filter(arg -> arg.startsWith("--config=") || arg.startsWith("--remote_cache=")).toList();
+    }
+
+    /** What the build and the aspect build pass for {@code selection} over {@link #definedLake()}. */
+    private static List<String> expectedSelection(String selection, boolean tokenForwarded) {
+        String pin = "--remote_cache=https://storage.googleapis.com/b-cache";
+        if (selection == null || selection.equals("cohub-cache-write")) {
+            return List.of(); // none; the bare write name is RF8's omission
+        }
+        if (selection.equals("cohub-cache-write@b-cache")) {
+            return List.of(tokenForwarded ? "--config=cohub-cache" : "--config=cohub-cache-write", pin);
+        }
+        if (selection.equals("cohub-cache@b-cache")) {
+            return List.of("--config=cohub-cache", pin);
+        }
+        return List.of("--config=" + selection);
+    }
+
+    @Test
+    void everyInvocationThatCanBuild_endsWithTheNoUploadOption_whileATokenIsForwarded_forEverySelection()
+            throws IOException {
+        for (Map<String, String> tokens : TOKEN_STATES) {
+            for (String selection : SELECTIONS) {
+                String why = selection + " with " + tokens.keySet();
+                Path lake = definedLake();
+                RecordingBazel bazel = new RecordingBazel();
+                BazelBuildRunner runner = runner(bazel, environment(selection, tokens));
+
+                List<String> lines = publishAll(runner, bazel, lake);
+
+                // build, info, the aspect build, the query and the two runs (the Maven local twin and PyPI)
+                assertThat(bazel.commands).as(why).hasSize(6);
+                for (List<String> command : bazel.commands) {
+                    if (builds(command)) {
+                        assertThat(command.indexOf(ForwardedRegistryTokens.NO_UPLOAD)).as(why + ": " + command)
+                                .isEqualTo(optionsEnd(command) - 1);
+                    } else {
+                        assertThat(command).as(why + ": " + command).doesNotContain(ForwardedRegistryTokens.NO_UPLOAD);
+                    }
+                    assertThat(String.join(" ", command)).as(why).doesNotContain(MARKER);
+                }
+                List<List<String>> builds = bazel.commands.stream().filter(c -> c.get(0).equals("build")).toList();
+                assertThat(builds).as(why).hasSize(2).allSatisfy(command -> assertThat(selected(command)).as(why)
+                        .isEqualTo(expectedSelection(selection, true)));
+                List<List<String>> runs = bazel.commands.stream().filter(c -> c.get(0).equals("run")).toList();
+                assertThat(runs).as(why).hasSize(2).allSatisfy(command -> assertThat(selected(command)).as(why).isEmpty());
+
+                // The report: once per invocation that can build, naming the forwarded variables only.
+                String names = tokens.size() == 2 ? "REGISTRY_TOKEN and NPM_REGISTRY_TOKEN are forwarded"
+                        : tokens.keySet().iterator().next() + " is forwarded";
+                List<String> reports = lines.stream().filter(line -> line.contains(REPORT)).toList();
+                assertThat(reports).as(why).hasSize(4).allSatisfy(line -> assertThat(line).startsWith("WARN")
+                        .contains(": " + names + " to Bazel's actions"));
+                if (tokens.size() == 1) {
+                    String other = tokens.containsKey("REGISTRY_TOKEN") ? "NPM_REGISTRY_TOKEN" : " REGISTRY_TOKEN";
+                    assertThat(reports).as(why).noneMatch(line -> line.contains(other));
+                }
+                assertThat(lines).as(why).noneMatch(line -> line.contains(MARKER));
+            }
+        }
+    }
+
+    @Test
+    void withNeitherToken_noInvocationGetsTheOption_andEachSelectionKeepsItsUploadSetting() throws IOException {
+        for (String selection : SELECTIONS) {
+            Path lake = definedLake();
+            RecordingBazel bazel = new RecordingBazel();
+            BazelBuildRunner runner = runner(bazel, environment(selection, Map.of("MAVEN_REPO",
+                    "file:///home/protolake/.m2/repository")));
+
+            List<String> lines = publishAll(runner, bazel, lake);
+
+            assertThat(bazel.commands).as(selection).hasSize(6)
+                    .allSatisfy(command -> assertThat(command).doesNotContain(ForwardedRegistryTokens.NO_UPLOAD));
+            assertThat(bazel.commands.stream().filter(c -> c.get(0).equals("build")).toList()).as(selection)
+                    .allSatisfy(command -> assertThat(selected(command)).isEqualTo(expectedSelection(selection, false)));
+            assertThat(lines).as(selection).noneMatch(line -> line.contains(REPORT));
+        }
+    }
+
+    // --- the selection line (R10-F1, option (B)): one per build that passes a project-cache configuration ---
+
+    private static final String LINE = "project cache config=";
+
+    private static List<String> selectionLines(List<String> lines) {
+        return lines.stream().filter(line -> line.contains(LINE)).toList();
+    }
+
+    @Test
+    void theSelectionLine_isLoggedByEachBuild_andNotByInfo_forEachPassedForm() throws IOException {
+        Map<String, String> forms = new java.util.LinkedHashMap<>();
+        forms.put("cohub-cache@b-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache@b-cache: project cache config=cohub-cache"
+                + " bucket=b-cache (the bucket handed over, matched to the address in .bazelrc.cohub-cache)");
+        forms.put("cohub-cache-write@b-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache-write@b-cache: project cache"
+                + " config=cohub-cache-write bucket=b-cache (the bucket handed over, matched to the address in"
+                + " .bazelrc.cohub-cache)");
+        forms.put("cohub-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache: project cache config=cohub-cache"
+                + " bucket=<not compared> (the selection names no bucket, so the build reads the bucket"
+                + " .bazelrc.cohub-cache names, unchecked)");
+        for (Map.Entry<String, String> form : forms.entrySet()) {
+            RecordingBazel bazel = new RecordingBazel();
+            BazelBuildRunner runner = runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", form.getKey()));
+            List<String> lines = publishAll(runner, bazel, definedLake());
+            // One from the build and one from the aspect build; info, the query and the runs pass no selection.
+            assertThat(selectionLines(lines)).as(form.getKey()).hasSize(2)
+                    .allSatisfy(line -> assertThat(line).startsWith("INFO").contains(form.getValue()));
+        }
+
+        // The write selection with a token forwarded: the line names the configuration actually passed.
+        RecordingBazel bazel = new RecordingBazel();
+        BazelBuildRunner runner = runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", "cohub-cache-write@b-cache",
+                "NPM_REGISTRY_TOKEN", MARKER));
+        List<String> lines = publishAll(runner, bazel, definedLake());
+        assertThat(selectionLines(lines)).hasSize(2).allSatisfy(line -> assertThat(line)
+                .contains("PROTOLAKE_BAZEL_CONFIG=cohub-cache-write@b-cache: project cache config=cohub-cache"
+                        + " bucket=b-cache (").doesNotContain(MARKER));
+    }
+
+    @Test
+    void noSelectionLine_forASelectionThatPassesNoProjectCacheConfiguration() throws IOException {
+        for (String selection : List.of("ci", "remote", "local", "nightly")) {
+            RecordingBazel bazel = new RecordingBazel();
+            List<String> lines = publishAll(runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", selection)), bazel,
+                    definedLake());
+            assertThat(selectionLines(lines)).as(selection).isEmpty();
+        }
+        RecordingBazel bazel = new RecordingBazel();
+        assertThat(selectionLines(publishAll(runner(bazel, Map.of()), bazel, definedLake()))).isEmpty();
+    }
+
+    @Test
+    void eachChangedNameState_logsTheOmissionWarning_andNoSelectionLine_andTheMatchingFileLogsTheLine()
+            throws IOException {
+        Map<String, String> states = new java.util.LinkedHashMap<>();
+        // state -> selection, each over a lake set up for it below
+        states.put("changed name, apply first", "cohub-cache-write@new-cache");
+        states.put("changed name, merge first", "cohub-cache@old-cache");
+        states.put("empty bucket", "cohub-cache-write@");
+        states.put("write name with no bucket", "cohub-cache-write");
+        states.put("file missing", "cohub-cache@b-cache");
+        states.put("address unreadable", "cohub-cache-write@b-cache");
+        for (Map.Entry<String, String> state : states.entrySet()) {
+            Path lake = switch (state.getKey()) {
+                case "changed name, apply first" -> lake("old-cache");
+                case "changed name, merge first" -> lake("new-cache");
+                case "file missing" -> {
+                    Path missing = lake("b-cache");
+                    Files.delete(missing.resolve(".bazelrc.cohub-cache"));
+                    yield missing;
+                }
+                case "address unreadable" -> {
+                    Path unread = lake("b-cache");
+                    Files.writeString(unread.resolve(".bazelrc.cohub-cache"),
+                            BazelConfigSelectionTest.rendered("b-cache") + BazelConfigSelectionTest.rendered("b-cache"));
+                    yield unread;
+                }
+                default -> lake("b-cache");
+            };
+            RecordingBazel bazel = new RecordingBazel();
+            List<String> lines = publishAll(runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", state.getValue())), bazel,
+                    lake);
+            assertThat(selectionLines(lines)).as(state.getKey()).isEmpty();
+            assertThat(lines).as(state.getKey()).anyMatch(line -> line.startsWith("WARN")
+                    && line.contains("building without the project's Bazel cache"));
+            assertThat(bazel.commands).as(state.getKey()).allSatisfy(command -> assertThat(selected(command)).isEmpty());
+        }
+
+        // The same selections over a file for the bucket they name are passed, and log the line.
+        for (String selection : List.of("cohub-cache-write@new-cache", "cohub-cache@old-cache")) {
+            String bucket = selection.substring(selection.indexOf('@') + 1);
+            RecordingBazel bazel = new RecordingBazel();
+            List<String> lines = publishAll(runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", selection)), bazel,
+                    lake(bucket));
+            assertThat(selectionLines(lines)).as(selection).hasSize(2).allSatisfy(line -> assertThat(line)
+                    .contains(LINE + selection.substring(0, selection.indexOf('@')) + " bucket=" + bucket + " ("));
         }
     }
 
