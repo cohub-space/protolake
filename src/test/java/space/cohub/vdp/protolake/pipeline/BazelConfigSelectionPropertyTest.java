@@ -1,0 +1,185 @@
+package space.cohub.vdp.protolake.pipeline;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.READ;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.WRITE;
+
+/**
+ * A named selection is passed only for the rendered file's bucket (build-pipeline.md § Remote
+ * cache: the runner passes a cache configuration only when the lake defines it, and a
+ * selection that names a bucket only when the file's address names the same bucket).
+ *
+ * <p>Seeded: each run logs its seed; {@code -Dprotolake.property.seed=<n>} repeats one. The
+ * domain is the bucket names Google's rules allow, which the engine's name check accepts, and
+ * the upper-case letters that check also admits; a name and its prefix; names that differ in one
+ * character; the read and the write configuration.
+ */
+class BazelConfigSelectionPropertyTest {
+
+    private static final int CASES = 400;
+    private static final String LOWER = "abcdefghijklmnopqrstuvwxyz0123456789";
+    private static final String INNER = LOWER + "-_.";
+
+    @TempDir
+    Path dir;
+
+    private static long seed() {
+        long seed = Long.getLong("protolake.property.seed", System.nanoTime());
+        System.out.println("BazelConfigSelectionPropertyTest seed=" + seed);
+        return seed;
+    }
+
+    /** A bucket name: 3 to 63 characters, or a dotted name up to 222; starts and ends with a letter or digit. */
+    static String bucketName(Random random) {
+        boolean upper = random.nextInt(8) == 0;
+        boolean dotted = random.nextInt(10) == 0;
+        int length = dotted ? 64 + random.nextInt(159) : 3 + random.nextInt(61);
+        StringBuilder name = new StringBuilder();
+        for (int i = 0; i < length; i++) {
+            String alphabet = (i == 0 || i == length - 1) ? LOWER : INNER;
+            if (dotted && i % 40 == 39 && i < length - 1) {
+                name.append('.');
+                continue;
+            }
+            char c = alphabet.charAt(random.nextInt(alphabet.length()));
+            name.append(upper && Character.isLetter(c) && random.nextBoolean() ? Character.toUpperCase(c) : c);
+        }
+        return name.toString();
+    }
+
+    /** Another name beside {@code name}: equal, a prefix of it, it a prefix of the other, one character off, or any. */
+    static String beside(String name, Random random) {
+        switch (random.nextInt(5)) {
+            case 0:
+                return name;
+            case 1:
+                return name.substring(0, 1 + random.nextInt(name.length() - 1));
+            case 2:
+                return name + INNER.charAt(random.nextInt(INNER.length())) + LOWER.charAt(random.nextInt(LOWER.length()));
+            case 3: {
+                int at = random.nextInt(name.length());
+                String alphabet = (at == 0 || at == name.length() - 1) ? LOWER : INNER;
+                char replacement;
+                do {
+                    replacement = alphabet.charAt(random.nextInt(alphabet.length()));
+                } while (replacement == name.charAt(at));
+                return name.substring(0, at) + replacement + name.substring(at + 1);
+            }
+            default:
+                return bucketName(random);
+        }
+    }
+
+    private Path lake(int index, String fileContent) throws IOException {
+        Path lake = Files.createDirectories(dir.resolve("lake-" + index));
+        Files.writeString(lake.resolve(".bazelrc"), BazelConfigSelectionTest.BAZELRC);
+        Files.writeString(lake.resolve(".bazelrc.cohub-cache"), fileContent);
+        return lake;
+    }
+
+    @Test
+    void aNamedSelectionIsPassedExactlyWhenItNamesTheFilesBucket() throws IOException {
+        long seed = seed();
+        Random random = new Random(seed);
+        int equal = 0;
+        for (int i = 0; i < CASES; i++) {
+            String fileBucket = bucketName(random);
+            String handed = beside(fileBucket, random);
+            String name = random.nextBoolean() ? READ : WRITE;
+            Path lake = lake(i, BazelConfigSelectionTest.rendered(fileBucket));
+
+            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, Map.of());
+
+            String why = "seed " + seed + ", case " + i + ": " + name + "@" + handed + " over a file for " + fileBucket;
+            if (handed.equals(fileBucket)) {
+                equal++;
+                assertThat(result.options()).as(why).isEqualTo(BazelConfigSelectionTest.passed(name, fileBucket));
+                assertThat(result.warnings()).as(why).isEmpty();
+            } else {
+                assertThat(result.options()).as(why).isEmpty();
+                assertThat(result.warnings()).as(why).singleElement().asString()
+                        .contains("The bucket handed over is " + handed + ";")
+                        .contains(".bazelrc.cohub-cache names " + fileBucket + ".");
+            }
+            for (String option : result.options()) {
+                if (option.startsWith("--config=")) {
+                    assertThat(option).as(why).isIn("--config=" + READ, "--config=" + WRITE);
+                }
+            }
+        }
+        assertThat(equal).as("seed " + seed + ": equal pairs drawn").isPositive().isLessThan(CASES);
+    }
+
+    @Test
+    void noProjectCacheConfigurationForABadNameOrAnUnreadableAddress() throws IOException {
+        long seed = seed();
+        Random random = new Random(seed);
+        List<String> notInABucketName = List.of("", " ", "\t", " ", " ", "\r\n", "\f", "﻿", "\uD800",
+                "−", "@", "/", ":", "#", "?", "%2F", "\"", "é");
+        for (int i = 0; i < CASES; i++) {
+            String bucket = bucketName(random);
+            String name = random.nextBoolean() ? READ : WRITE;
+            String fileContent = BazelConfigSelectionTest.rendered(bucket);
+            String handed = bucket;
+            String kind;
+            switch (random.nextInt(4)) {
+                case 0: {
+                    kind = "a bad handed name";
+                    // The empty name, or the file's own name with a character no bucket name holds.
+                    String bad = notInABucketName.get(random.nextInt(notInABucketName.size()));
+                    int at = random.nextInt(bucket.length() + 1);
+                    handed = bad.isEmpty() ? "" : bucket.substring(0, at) + bad + bucket.substring(at);
+                    break;
+                }
+                case 1:
+                    kind = "no address";
+                    fileContent = fileContent.replaceFirst("build:cohub-cache --remote_cache=[^\\n]*\\n", "");
+                    break;
+                case 2: {
+                    kind = "two addresses";
+                    String other = random.nextBoolean() ? bucket : bucketName(random);
+                    fileContent = fileContent + "build:cohub-cache --remote_cache=https://storage.googleapis.com/"
+                            + other + "\n";
+                    break;
+                }
+                default: {
+                    kind = "another form";
+                    List<String> forms = List.of(
+                            "https://storage.googleapis.com/" + bucket + "/",
+                            "https://storage.googleapis.com/" + bucket + "/cas",
+                            "http://storage.googleapis.com/" + bucket,
+                            "https://storage.cloud.google.com/" + bucket,
+                            "https://" + bucket + ".storage.googleapis.com",
+                            "https://s3.amazonaws.com/" + bucket,
+                            "grpcs://storage.googleapis.com/" + bucket,
+                            "https://u:p@storage.googleapis.com/" + bucket,
+                            "https://storage.googleapis.com/" + bucket + "?x=y",
+                            "\"https://storage.googleapis.com/" + bucket + "\"");
+                    fileContent = fileContent.replace("https://storage.googleapis.com/" + bucket,
+                            forms.get(random.nextInt(forms.size())));
+                    break;
+                }
+            }
+            Path lake = lake(i, fileContent);
+            String why = "seed " + seed + ", case " + i + " (" + kind + "): " + name + "@" + handed;
+            BazelConfigSelection.Result result = BazelConfigSelection.select(name + "@" + handed, lake, Map.of());
+            assertThat(result.options()).as(why).isEmpty();
+
+            // The same selection over the engine's file for that bucket is passed, so what left the
+            // cache out above is the bad part alone.
+            Files.writeString(lake.resolve(".bazelrc.cohub-cache"), BazelConfigSelectionTest.rendered(bucket));
+            assertThat(BazelConfigSelection.select(name + "@" + bucket, lake, Map.of()).options()).as(why)
+                    .isEqualTo(BazelConfigSelectionTest.passed(name, bucket));
+        }
+    }
+}

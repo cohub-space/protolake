@@ -18,9 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Executes Bazel build commands.
@@ -50,10 +48,8 @@ public class BazelBuildRunner {
     @ConfigProperty(name = "protolake.build.bazel-options", defaultValue = "--jobs=4")
     String defaultBazelOptions;
 
-    // Allowed values for PROTOLAKE_BAZEL_CONFIG env var.
-    // Each value maps to a --config=<name> flag in Bazel, which selects
-    // a named config profile from .bazelrc / .bazelrc.remote-cache.
-    private static final Set<String> ALLOWED_BAZEL_CONFIGS = Set.of("ci", "remote", "local");
+    // The environment PROTOLAKE_BAZEL_CONFIG and the forwarded registry tokens are read from.
+    Map<String, String> environment = System.getenv();
 
     /**
      * Cleans bazel cache for a lake.
@@ -451,7 +447,7 @@ public class BazelBuildRunner {
             throws IOException {
         List<String> args = new ArrayList<>();
         args.add("build");
-        args.addAll(sharedOptions(extractVersionActionEnvs(metadata)));
+        args.addAll(sharedOptions(lakeRoot, extractVersionActionEnvs(metadata)));
         args.add("--nokeep_going");
         args.add("--aspects=" + aspect);
         args.add("--output_groups=" + outputGroup);
@@ -467,7 +463,7 @@ public class BazelBuildRunner {
     public Path bazelBin(Path lakeRoot, BuildOperationMetadata metadata) throws IOException {
         List<String> args = new ArrayList<>();
         args.add("info");
-        args.addAll(sharedOptions(extractVersionActionEnvs(metadata)));
+        args.addAll(sharedOptions(lakeRoot, extractVersionActionEnvs(metadata)));
         args.add("bazel-bin");
         String output = bazelCommand.runWithOutput(lakeRoot, args.toArray(new String[0]));
         return bazelBinFrom(output)
@@ -555,12 +551,12 @@ public class BazelBuildRunner {
 
     /**
      * The options every build of a lake passes, before its target patterns: the
-     * default options, the PROTOLAKE_BAZEL_CONFIG profile and the version
-     * action_envs. Builds that agree on them share Bazel's analysis cache;
-     * {@code --action_env} is part of the configuration, so a build without the
-     * main build's values would discard it.
+     * default options, what PROTOLAKE_BAZEL_CONFIG selects (the lake defines it, see
+     * {@link BazelConfigSelection}) and the version action_envs. Builds that agree on
+     * them share Bazel's analysis cache; {@code --action_env} is part of the
+     * configuration, so a build without the main build's values would discard it.
      */
-    private List<String> sharedOptions(Map<String, String> actionEnvs) {
+    private List<String> sharedOptions(Path lakeRoot, Map<String, String> actionEnvs) {
         List<String> args = new ArrayList<>();
         if (defaultBazelOptions != null && !defaultBazelOptions.isEmpty()) {
             for (String option : defaultBazelOptions.split(" ")) {
@@ -570,18 +566,12 @@ public class BazelBuildRunner {
             }
         }
 
-        // PROTOLAKE_BAZEL_CONFIG (e.g. "ci") selects a named profile in
-        // .bazelrc / .bazelrc.remote-cache.
-        String bazelConfig = System.getenv("PROTOLAKE_BAZEL_CONFIG");
-        if (bazelConfig != null && !bazelConfig.isEmpty()) {
-            String normalized = bazelConfig.toLowerCase(Locale.ROOT);
-            if (ALLOWED_BAZEL_CONFIGS.contains(normalized)) {
-                args.add("--config=" + normalized);
-            } else {
-                LOG.warnf("Ignoring unknown PROTOLAKE_BAZEL_CONFIG value '%s'. Allowed: %s",
-                        bazelConfig, ALLOWED_BAZEL_CONFIGS);
-            }
+        BazelConfigSelection.Result selection = BazelConfigSelection.select(
+                environment.get(BazelConfigSelection.VARIABLE), lakeRoot, environment);
+        for (String warning : selection.warnings()) {
+            LOG.warn(warning);
         }
+        args.addAll(selection.options());
 
         if (actionEnvs != null) {
             for (var entry : actionEnvs.entrySet()) {
@@ -603,7 +593,7 @@ public class BazelBuildRunner {
                                         Map<String, String> actionEnvs) {
         List<String> args = new ArrayList<>();
         args.add(command);
-        args.addAll(sharedOptions(actionEnvs));
+        args.addAll(sharedOptions(lakeRoot, actionEnvs));
         args.add("--keep_going");
         args.add("--show_progress");
         args.add("--progress_report_interval=10");

@@ -67,4 +67,8 @@ try-import %workspace%/.bazelrc.remote-cache
 # project's Bazel cache entry names a bucket (GCP projects only). It defines
 # two configurations, cohub-cache (read) and cohub-cache-write. try-import
 # skips a missing file, so a lake without it builds as before.
+# Select with PROTOLAKE_BAZEL_CONFIG=cohub-cache, or in CI with the bucket the
+# job was handed: cohub-cache@<bucket> or cohub-cache-write@<bucket>. ProtoLake
+# passes one only while this file is present and imported here and, for a
+# selection that names a bucket, names that bucket.
 try-import %workspace%/.bazelrc.cohub-cache
