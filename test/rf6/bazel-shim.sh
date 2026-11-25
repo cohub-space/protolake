@@ -1,13 +1,16 @@
 #!/bin/bash
-# The rf6 harness's stand-in for bazel (PROTO_LAKE_BAZEL_CMD), inside the image under test.
+# The rf6 harness's stand-in for bazel, inside the image under test. container.py installs it
+# twice: as PROTO_LAKE_BAZEL_CMD, for the Bazel ProtoLake starts, and as `bazel` first on
+# ProtoLake's PATH, for a Bazel that a process ProtoLake started finds by name (a script's own
+# `bazel run`). It records which in inv-<n>.via: protolake, or path.
 #
-# For every invocation ProtoLake makes it records the arguments exactly as ProtoLake passed
-# them (inv-<n>.argv, one per line). For an invocation that can build it then writes the
-# rf6 aspect's salts (rf6/hit.txt from the command and its targets, the same in every pass;
-# rf6/miss.txt fresh), tags the invocation's cache requests with x-rf6-invocation and writes
-# its build events (inv-<n>.bep.json), both right after the command word so ProtoLake's own
-# options keep their order and the last word. In warm-up mode it appends --remote_cache= last,
-# so the warm-up pass, which fills the repository cache, reaches no cache at all.
+# For every invocation it records the arguments exactly as they were passed (inv-<n>.argv,
+# one per line). For an invocation that can build it then writes the rf6 aspect's salts
+# (rf6/hit.txt from the command and its targets, the same in every pass; rf6/miss.txt fresh),
+# tags the invocation's cache requests with x-rf6-invocation and writes its build events
+# (inv-<n>.bep.json), both right after the command word so the caller's own options keep
+# their order and the last word. In warm-up mode it appends --remote_cache= last, so no
+# invocation of the warm-up pass, which fills the repository cache, reaches a remote cache.
 set -u
 
 out=/rf6-out
@@ -28,6 +31,10 @@ done
 seq=$(( $(cat "$out/.seq" 2>/dev/null || echo 0) + 1 ))
 echo "$seq" > "$out/.seq"
 printf '%s\n' "${args[@]}" > "$out/inv-$seq.argv"
+case "${0##*/}" in
+    bazel) echo path > "$out/inv-$seq.via" ;;
+    *) echo protolake > "$out/inv-$seq.via" ;;
+esac
 
 case "$cmd" in
     build|run|test|coverage) ;;

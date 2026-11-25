@@ -9,9 +9,11 @@ store shared by every prefix, so the seed pass's entries serve every profile's r
 
 What it keeps is counts only: per invocation (the x-rf6-invocation header the harness's
 Bazel shim sets, "-" when absent), scheme, prefix, kind, method and status. Every PUT is
-counted, the ones it refuses included. Stored entries live in the container's own
-filesystem and go with it; it logs nothing. GET /__rf6/counts[?pass=<id>] returns the
-counts as JSON (one pass's invocations and the unattributed ones, with pass=).
+counted as an attempt (method PUT) before its body is read, the ones it refuses or does not
+store included. A PUT whose whole body it stored and answered is counted once more, as
+PUT-STORED with status 200, after the reply: a successful upload. Stored entries live in the
+container's own filesystem and go with it; it logs nothing. GET /__rf6/counts[?pass=<id>]
+returns the counts as JSON (one pass's invocations and the unattributed ones, with pass=).
 """
 
 import http.server
@@ -85,17 +87,28 @@ def handler_for(scheme):
             return None
 
         def _body(self):
+            """The request's whole body, or None when the client stopped before its end."""
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
                 chunks = []
                 while True:
-                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                    line = self.rfile.readline()
+                    if not line.endswith(b"\n"):
+                        return None
+                    size = int(line.split(b";")[0].strip() or b"0", 16)
                     if size == 0:
-                        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
-                            pass
-                        return b"".join(chunks)
-                    chunks.append(self.rfile.read(size))
-                    self.rfile.readline()
-            return self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+                        while True:
+                            trailer = self.rfile.readline()
+                            if trailer in (b"\r\n", b"\n"):
+                                return b"".join(chunks)
+                            if not trailer.endswith(b"\n"):
+                                return None
+                    chunk = self.rfile.read(size)
+                    if len(chunk) != size or not self.rfile.readline().endswith(b"\n"):
+                        return None
+                    chunks.append(chunk)
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            data = self.rfile.read(length)
+            return data if len(data) == length else None
 
         def _reply(self, status, body=b"", length=None, content_type="application/octet-stream"):
             self.send_response(status)
@@ -133,7 +146,8 @@ def handler_for(scheme):
                 self._reply(status, data or b"")
 
         def do_PUT(self):
-            # Counted before the body is read, so an upload cut off midway is still an attempt.
+            # The attempt is counted before the body is read, so an upload cut off midway, or
+            # one whose store fails, is still one; PUT-STORED only once it is stored and answered.
             target = self._target()
             if target is None:
                 count(self._invocation(), scheme, "-", "-", "PUT", 400)
@@ -141,9 +155,14 @@ def handler_for(scheme):
                 self._reply(400)
                 return
             prefix, kind, digest = target
-            count(self._invocation(), scheme, prefix, kind, "PUT", 200)
-            write_blob(kind, digest, self._body())
+            count(self._invocation(), scheme, prefix, kind, "PUT", "attempt")
+            data = self._body()
+            if data is None:
+                self.close_connection = True  # cut off: nothing stored, and no one to answer
+                return
+            write_blob(kind, digest, data)
             self._reply(200)
+            count(self._invocation(), scheme, prefix, kind, "PUT-STORED", 200)
 
         def _other(self):
             if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):

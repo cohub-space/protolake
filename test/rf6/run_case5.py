@@ -12,12 +12,14 @@ cohub-cache-write, cohub-cache-write@rf6-project) under each forwarding state (n
 variable, REGISTRY_TOKEN alone, NPM_REGISTRY_TOKEN alone, both), one `protolake publish` of
 a fixture lake per pair, every profile's cache routed to the recorder with uploads on in the
 lake's rc (the uploading controls), then the read profile once more as the engine renders
-it. Every invocation that can build, publish's `bazel run`s included, gets a cached hit and
-a fresh cacheable local miss from the harness's aspect. The checks per invocation: the
+it. Every invocation that can build gets a cached hit and a fresh cacheable local miss from
+the harness's aspect: publish's `bazel run`s, and any Bazel that a process ProtoLake started
+found on its PATH (the shim is first there too), included. The checks per invocation: the
 effective selection and cache address; with a token forwarded, the no-upload option last,
-reads, and no upload attempt at all; with neither, a read and a successful upload in the
-control and none from the read profile as rendered; ProtoLake's report naming only the
-forwarded variables; the selection line. Every captured file (arguments, build events,
+reads, and no upload attempt at all; with neither, a read and an upload the recorder stored
+and answered in the control, and no attempt from the read profile as rendered. Per pass:
+ProtoLake's report, once for each invocation it started itself that can build, naming only
+the forwarded variables; the selection line. Every captured file (arguments, build events,
 logs, the recorder's counts) is searched for the token values, which are random per run
 and never written down.
 
@@ -147,12 +149,16 @@ def read_invocations(pass_dir):
         argv = argv_file.read_text(errors="replace").splitlines()
         command, at = command_at(argv)
         ordinal_file = pass_dir / ("inv-%d.ordinal" % seq)
+        via_file = pass_dir / ("inv-%d.via" % seq)
         found.append({
             "seq": seq,
             "argv": argv,
             "command": command,
             "at": at,
             "kind": kind_of(argv),
+            # protolake: ProtoLake started it; path: a process ProtoLake started found the shim
+            # on its PATH; unknown (the shim wrote neither) fails the pass
+            "via": via_file.read_text().strip() if via_file.exists() else "unknown",
             "ordinal": int(ordinal_file.read_text().strip()) if ordinal_file.exists() else None,
             "bep": pass_dir / ("inv-%d.bep.json" % seq),
         })
@@ -238,23 +244,32 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
         fail("protolake publish exited %d (log: passes/%s/protolake.log)" % (exit_code, pid))
 
     invocations = read_invocations(pass_dir)
+    for inv in invocations:
+        if inv["via"] not in ("protolake", "path"):
+            fail("coverage: invocation %s has no record of how Bazel was reached" % inv["seq"])
+    # Every invocation that can build is checked below, a Bazel that a process ProtoLake
+    # started found on its PATH (nested) as much as ProtoLake's own.
     builds = [i for i in invocations if i["command"] in BUILD_COMMANDS]
+    own = [i for i in builds if i["via"] == "protolake"]
     kinds = [i["kind"] for i in builds]
     for needed in ("gazelle", "build", "aspect", "publish"):
         if needed not in kinds:
             fail("coverage: no %s invocation was recorded" % needed)
+    own_kinds = [i["kind"] for i in own]
     for name in ("build", "aspect"):
-        if kinds.count(name) > 1:
-            fail("coverage: %d %s invocations, one expected" % (kinds.count(name), name))
+        if own_kinds.count(name) > 1:
+            fail("coverage: %d %s invocations, one expected" % (own_kinds.count(name), name))
 
     want_options, want_address = expected_selection(selection, bool(forwarded))
     entries = []
     for inv in builds:
-        label = "invocation %s (%s)" % (inv["seq"], inv["kind"])
+        label = "invocation %s (%s%s)" % (inv["seq"], inv["kind"], ", nested" if inv["via"] == "path" else "")
         argv = inv["argv"]
         end = options_end(argv, inv["at"])
         selected = [a for a in argv[inv["at"] + 1:end] if a.startswith("--config=") or a.startswith("--remote_cache=")]
-        project_selected = inv["kind"] in ("build", "aspect")
+        # Only ProtoLake's own build and aspect build pass the selection; a nested Bazel uses
+        # the lake's default profile.
+        project_selected = inv["via"] == "protolake" and inv["kind"] in ("build", "aspect")
         options = want_options if project_selected else []
         address = want_address if project_selected else ADDRESS["default"]
         if selected != options:
@@ -282,12 +297,12 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
         if elsewhere:
             fail("%s sent %d request(s) to another cache than %s" % (label, total(elsewhere), profile(address)))
         reads = total(rows, "GET")
-        puts = total(rows, "PUT")
+        puts = total(rows, "PUT")  # every attempt, counted before its body is read
         if reads == 0:
             fail("coverage: %s made no read at the recorder" % label)
         if forwarded and puts:
             fail("%s attempted %d upload(s) with %s forwarded" % (label, puts, " and ".join(forwarded)))
-        if not forwarded and not read_profile_off and total(rows, "PUT", "200", "ac") == 0:
+        if not forwarded and not read_profile_off and total(rows, "PUT-STORED", "200", "ac") == 0:
             fail("%s made no successful upload in its uploading control" % label)
         if read_profile_off and puts:
             fail("%s attempted %d upload(s) from the read profile as rendered" % (label, puts))
@@ -299,6 +314,7 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
 
         entries.append({
             "seq": inv["seq"], "ordinal": inv["ordinal"], "kind": inv["kind"], "command": inv["command"],
+            "via": inv["via"],
             "selection_options": [profile(a.split("=", 1)[1]) if a.startswith("--remote_cache=") else a
                                   for a in selected],
             "no_upload_last": forwarded and last == end - 1,
@@ -310,8 +326,11 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
 
     reports = [l for l in log_lines if REPORT in l]
     if forwarded:
-        if len(reports) != len(builds):
-            fail("%d no-upload report(s) for %d invocations that can build" % (len(reports), len(builds)))
+        # BazelCommand reports each invocation that can build that ProtoLake starts, the gazelle
+        # phase's two passes included; a nested Bazel is not ProtoLake's and logs no report.
+        if len(reports) != len(own):
+            fail("%d no-upload report(s) for %d invocations ProtoLake started that can build"
+                 % (len(reports), len(own)))
         for line in reports:
             named = line.split(REPORT, 1)[1].split(": ", 1)[-1].split(" to Bazel's actions", 1)[0]
             if named != forwarded_phrase(forwarded):
@@ -334,7 +353,8 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
         "id": pid, "role": spec["role"], "requested_selection": None if selection == "none" else selection,
         "forwarded": forwarded, "rc_variant": variant, "exit_code": exit_code,
         "selection_lines": len(lines), "no_upload_reports": len(reports),
-        "invocations": entries, "failures": failures,
+        "nested_invocations": sum(1 for i in builds if i["via"] == "path"), "invocations": entries,
+        "failures": failures,
     }, failures
 
 

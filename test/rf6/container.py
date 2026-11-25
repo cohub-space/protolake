@@ -3,10 +3,11 @@
   python3 -I /rf6/container.py fixture   builds the fixture lake in /proto-lake
   python3 -I /rf6/container.py pass      runs one `protolake publish` over it
 
-Each step does its root work (ownership, the trust store, the shim) and runs ProtoLake as
+Each step does its root work (ownership, the trust store, the shims) and runs ProtoLake as
 the image's own user, uid 1001, the way protolakew does. The environment the harness hands
 the container (the registry tokens of the pass's forwarding state, PROTOLAKE_BAZEL_CONFIG,
-the RF6_* settings) reaches ProtoLake unchanged.
+the RF6_* settings) reaches ProtoLake unchanged; a pass puts the shim's directory first on
+its PATH.
 """
 
 import os
@@ -20,6 +21,9 @@ LAKE = BASE / "rf6_lake"
 TRUST_STORE = BASE / "rf6-cacerts"
 HARNESS = pathlib.Path("/rf6")
 SHIM = pathlib.Path("/usr/local/bin/rf6-bazel-shim")
+# The same shim as `bazel`, first on ProtoLake's PATH: a Bazel that a process ProtoLake starts
+# runs by name (a script's own `bazel run`) is recorded, tagged and checked like ProtoLake's.
+PATH_SHIM = pathlib.Path("/opt/rf6-bin/bazel")
 REPO_CACHE = pathlib.Path("/home/protolake/rf6-repo-cache")
 UID = 1001
 BUCKET = "rf6-project"
@@ -151,15 +155,20 @@ def one_pass():
     variant = os.environ.get("RF6_VARIANT", "control")
     if variant not in VARIANTS:
         fail("unknown RF6_VARIANT " + variant)
-    shutil.copyfile(HARNESS / "bazel-shim.sh", SHIM)
-    os.chmod(SHIM, 0o755)
+    PATH_SHIM.parent.mkdir(parents=True, exist_ok=True)
+    for shim in (SHIM, PATH_SHIM):
+        shutil.copyfile(HARNESS / "bazel-shim.sh", shim)
+        os.chmod(shim, 0o755)
     REPO_CACHE.mkdir(parents=True, exist_ok=True)
     os.chown(REPO_CACHE, UID, UID)
     (LAKE / ".bazelrc.rf6-variant").write_text(VARIANTS[variant])
     os.chown(LAKE / ".bazelrc.rf6-variant", UID, UID)
 
     env = protolake_env()
-    env.update(PROTO_LAKE_BAZEL_CMD=str(SHIM), PROTO_LAKE_BAZEL_TIMEOUT="3600", PROTO_LAKE_TIMEOUT="3600")
+    env.update(PROTO_LAKE_BAZEL_CMD=str(SHIM), PROTO_LAKE_BAZEL_TIMEOUT="3600", PROTO_LAKE_TIMEOUT="3600",
+               PATH=str(PATH_SHIM.parent) + os.pathsep + env.get("PATH", os.defpath))
+    if shutil.which("bazel", path=env["PATH"]) != str(PATH_SHIM):
+        fail("the shim is not the first bazel on ProtoLake's PATH")
     args = as_protolake(["java", "-jar", "/deployments/app.jar", "publish", "--lake-path", str(LAKE),
                          "--skip-validation"])
     sys.stdout.flush()

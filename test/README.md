@@ -47,7 +47,8 @@ test/
 │   ├── run_case5.py              host driver: the crossing, the checks, record.json
 │   ├── container.py              fixture lake and one publish, inside the image under test
 │   ├── recorder.py               the cache recorder (counts only), inside the same image
-│   ├── bazel-shim.sh             records each Bazel invocation, salts and tags it
+│   ├── bazel-shim.sh             records each Bazel invocation, ProtoLake's and nested ones, salts and tags it
+│   ├── selftest.py               the recorder's counts and the driver's checks, offline (Rf6HarnessTest)
 │   └── lake/rf6/                 the salted aspect copied into the fixture lake
 └── runner/
     └── Dockerfile         karate-runner image build context
@@ -61,7 +62,8 @@ local cache recorder: each `PROTOLAKE_BAZEL_CONFIG` selection under each registr
 state, one `protolake publish` of a fixture lake per pair. It checks that a build which
 forwards a token ends every Bazel invocation that can build with
 `--remote_upload_local_results=false` and attempts no upload, and that the uploading
-controls do upload. It writes `record.json` and the captures to `--out`. It needs Docker
+controls do upload. Its shim is also first on ProtoLake's PATH as `bazel`, so a Bazel
+that something ProtoLake runs starts by name is checked too. It writes `record.json` and the captures to `--out`. It needs Docker
 with network access (Bazel modules, toolchains, npm; protolake-gazelle from GitHub unless
 `--gazelle-source <checkout>`), `openssl` and Python 3.8+. A full run is about 36 passes.
 `--selections` and `--states` run part of it, and such a run exits 3.
