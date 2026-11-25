@@ -7,9 +7,12 @@ import java.util.Set;
 
 /**
  * The registry tokens a lake's build forwards to Bazel's actions, and the one thing ProtoLake
- * does about them: while either reaches a Bazel invocation that can build, that invocation ends
- * its options with {@link #NO_UPLOAD}, so Bazel uploads no result of an action it ran locally
- * to a remote cache, whatever configuration the build selected, and with none.
+ * does about them: while either reaches a Bazel invocation that can build and that ProtoLake
+ * starts ({@link BazelCommand}, through which it starts every one), that invocation ends its
+ * options with {@link #NO_UPLOAD}, so Bazel uploads no result of an action it ran locally to a
+ * remote cache, whatever configuration the build selected, and with none. A Bazel started some
+ * other way, by hand or by the lake's {@code //tools:gazelle_wrapper} (which ProtoLake does not
+ * run), gets no such option.
  *
  * <p>A lake's {@code .bazelrc} (ProtoLake's template) forwards both tokens to every action with
  * {@code --action_env}, so a token becomes part of each action's environment and key, and an

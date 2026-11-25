@@ -22,10 +22,12 @@ import java.util.Optional;
  * Provides a type-safe interface for Bazel operations with proper error handling
  * and timeout management.
  *
- * <p>Every Bazel invocation ProtoLake makes passes through here, so this is where a build that
- * carries a registry token is kept from uploading to a remote cache
- * ({@link ForwardedRegistryTokens}): an invocation that can build ends its options with the
- * no-upload option while either token reaches Bazel, and the log says so by variable name.
+ * <p>ProtoLake starts every Bazel process here, so this is where a build that carries a registry
+ * token is kept from uploading to a remote cache ({@link ForwardedRegistryTokens}): an invocation
+ * that can build ends its options with the no-upload option while either token reaches Bazel, and
+ * the log says so by variable name. Nothing ProtoLake runs starts a Bazel of its own: the gazelle
+ * phase runs its two passes here, not through the lake's {@code //tools:gazelle_wrapper}, whose own
+ * Bazel runs, like any Bazel a person runs, would get no such option.
  */
 @ApplicationScoped
 public class BazelCommand {

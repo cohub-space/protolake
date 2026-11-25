@@ -62,12 +62,17 @@ public class GazelleRunner {
         List<String> logs = new ArrayList<>();
 
         try {
-            // Run the gazelle wrapper (standard + protolake passes)
-            LOG.debugf("Running gazelle wrapper for lake: %s", lake.getName());
-            gazelleStatus.setSubPhase("Running gazelle wrapper");
+            // Standard Gazelle (proto_library rules), then protolake-gazelle (service bundle
+            // rules). Both passes run here through BazelCommand, which ends each with the
+            // no-upload option while a registry token is forwarded (RF6). The lake's
+            // //tools:gazelle_wrapper runs the same passes, but through Bazel processes it starts
+            // itself, which BazelCommand never sees, so ProtoLake does not run it.
+            LOG.debugf("Running gazelle passes for lake: %s", lake.getName());
+            gazelleStatus.setSubPhase("Running standard gazelle");
+            logs.add(bazelCommand.runWithOutput(lakeRoot, "run", "//:gazelle"));
 
-            String logOutput = bazelCommand.runWithOutput(lakeRoot, "run", "//tools:gazelle_wrapper");
-            logs.add(logOutput);
+            gazelleStatus.setSubPhase("Running protolake-gazelle");
+            logs.add(bazelCommand.runWithOutput(lakeRoot, "run", "//:gazelle-protolake"));
 
             LOG.infof("Gazelle completed successfully for lake: %s", lake.getName());
 
@@ -79,9 +84,9 @@ public class GazelleRunner {
                 .addAllLogLines(logs);
 
         } catch (Exception e) {
-            // Fallback to standard gazelle if wrapper fails
-            LOG.warnf("Gazelle wrapper failed, trying standard gazelle: %s", e.getMessage());
-            logs.add("Gazelle wrapper failed: " + e.getMessage());
+            // Fallback: the two passes once more, a protolake-gazelle failure only logged
+            LOG.warnf("Gazelle passes failed, trying standard gazelle again: %s", e.getMessage());
+            logs.add("Gazelle passes failed: " + e.getMessage());
 
             try {
                 gazelleStatus.setSubPhase("Running standard gazelle");

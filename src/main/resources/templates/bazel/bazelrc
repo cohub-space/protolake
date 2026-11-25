@@ -41,9 +41,10 @@ build --action_env=PATH
 
 # Pass publishing env vars through to Bazel actions
 # REGISTRY_TOKEN and NPM_REGISTRY_TOKEN become part of every action while set.
-# ProtoLake then ends every bazel build and run with
+# ProtoLake then ends each bazel build and run it starts with
 # --remote_upload_local_results=false, so no locally run result is uploaded to
-# a remote cache, and passes cohub-cache for cohub-cache-write. Nothing else a
+# a remote cache, and passes cohub-cache for cohub-cache-write. A bazel you run
+# yourself, //tools:gazelle_wrapper included, gets neither. Nothing else a
 # configuration does with them (a remote executor, a build-event upload, the
 # disk cache below) is checked.
 build --action_env=HOME
