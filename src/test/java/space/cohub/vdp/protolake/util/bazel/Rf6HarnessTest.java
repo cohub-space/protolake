@@ -17,9 +17,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * needs Docker and runs by hand, test/README.md). The recorder counts every PUT as an attempt
  * and a successful upload only once it stored the whole body and answered; the driver checks a
  * Bazel that a process ProtoLake started found on its PATH like ProtoLake's own invocations, and
- * counts ProtoLake's report against its own invocations only.
+ * counts ProtoLake's report against its own invocations only; and the shim, run in front of a
+ * stub for the real bazel, records an invocation ProtoLake starts and one a process under it
+ * starts by name, each with how it was reached.
  *
- * <p>Skipped when {@code python3} is not on the PATH (the harness is stdlib-only).
+ * <p>Skipped when {@code python3} is not on the PATH (the harness is stdlib-only). The shim
+ * part also runs {@code /bin/bash}.
  */
 class Rf6HarnessTest {
 
@@ -36,6 +39,11 @@ class Rf6HarnessTest {
     @Test
     void theDriver_checksANestedBazelLikeProtoLakesOwn_andCountsReportsForProtoLakesOwn() throws Exception {
         assertSelftestPasses("checks");
+    }
+
+    @Test
+    void theShim_recordsHowEachInvocationWasReached_andKeepsTheCallersLastOption() throws Exception {
+        assertSelftestPasses("shim");
     }
 
     private void assertSelftestPasses(String part) throws Exception {

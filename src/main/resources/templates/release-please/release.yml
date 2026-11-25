@@ -12,6 +12,14 @@
 # Configure repository variables (Settings → Secrets and variables → Actions):
 #   GCP_PROJECT_ID, GCP_REGION  — for AR URLs
 #   WIF_PROVIDER, CI_SERVICE_ACCOUNT — for workload identity federation
+#
+# In a cohub project whose Bazel cache is on, base-deploy also sets
+# BAZEL_CACHE_BUCKET, BAZEL_CACHE_WRITER_SERVICE_ACCOUNT and
+# BAZEL_CACHE_READER_SERVICE_ACCOUNT. While they are set, the two jobs below
+# that build use the project's cache in place of the lake's own (lake.yaml's
+# config.remote_cache); the comment at each job's sign-in says how. Leave
+# them unset in a lake used without cohub: each job then signs in as the CI
+# account and selects ci.
 name: release
 
 on:
@@ -252,21 +260,43 @@ jobs:
           ref: ${{ env.RELEASE_BRANCH }}
 
       # The remote cache is speed, not correctness: a lake without workload
-      # identity builds cold and skips the ci config that needs it.
+      # identity builds cold and skips the cache configuration that needs it.
+      #
+      # This build passes no registry token to its actions, so a run on main
+      # may write the project's Bazel cache. While BAZEL_CACHE_BUCKET and the
+      # account's variable are set, a run on main signs in as the cache's
+      # writer and selects cohub-cache-write, and a run on any other ref (a
+      # dispatch from a branch) signs in as the cache's reader and selects
+      # cohub-cache, the read configuration. Each selection names the bucket
+      # BAZEL_CACHE_BUCKET holds: ProtoLake passes it to Bazel only when the
+      # lake's .bazelrc.cohub-cache points at that bucket, and otherwise
+      # builds without the cache and says why. With the variables unset the
+      # job signs in as the CI account and selects ci, the lake's own cache.
+      # The sign-in here and the selection in the build step take the same
+      # branch for the same variables: change them together.
       - if: vars.WIF_PROVIDER != ''
         id: auth
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+          service_account: >-
+            ${{ vars.BAZEL_CACHE_BUCKET != '' && github.ref == 'refs/heads/main' && vars.BAZEL_CACHE_WRITER_SERVICE_ACCOUNT
+            || vars.BAZEL_CACHE_BUCKET != '' && vars.BAZEL_CACHE_READER_SERVICE_ACCOUNT
+            || vars.CI_SERVICE_ACCOUNT }}
 
       - if: vars.WIF_PROVIDER != ''
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Regenerate the lake against the bumped bundle versions
+        env:
+          PROTOLAKE_BAZEL_CONFIG: >-
+            ${{ vars.WIF_PROVIDER != '' && vars.BAZEL_CACHE_BUCKET != '' && github.ref == 'refs/heads/main'
+            && vars.BAZEL_CACHE_WRITER_SERVICE_ACCOUNT != '' && format('cohub-cache-write@{0}', vars.BAZEL_CACHE_BUCKET)
+            || vars.WIF_PROVIDER != '' && vars.BAZEL_CACHE_BUCKET != ''
+            && vars.BAZEL_CACHE_READER_SERVICE_ACCOUNT != '' && format('cohub-cache@{0}', vars.BAZEL_CACHE_BUCKET)
+            || (vars.WIF_PROVIDER != '' && 'ci' || '') }}
         run: |
           PROTOLAKE_IMAGE="${{ env.PROTOLAKE_IMAGE }}" \
-          PROTOLAKE_BAZEL_CONFIG="${{ vars.WIF_PROVIDER != '' && 'ci' || '' }}" \
             ./protolakew --pull always build
 
       # Only what the build regenerates: buf.yaml, buf.gen.yaml and .bazelrc
@@ -319,11 +349,40 @@ jobs:
 
       - uses: google-github-actions/setup-gcloud@v2
 
+      # This build passes the registry token to every action, so it reads a
+      # cache and writes none. While BAZEL_CACHE_BUCKET and
+      # BAZEL_CACHE_READER_SERVICE_ACCOUNT are set, this second sign-in makes
+      # the credentials file of the project cache's reader, for Bazel alone.
+      # It exports nothing: gcloud, and so the registry token, stay the CI
+      # account's from the sign-in above.
+      - id: cache-auth
+        if: vars.BAZEL_CACHE_BUCKET != '' && vars.BAZEL_CACHE_READER_SERVICE_ACCOUNT != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.BAZEL_CACHE_READER_SERVICE_ACCOUNT }}
+          export_environment_variables: false
+
+      # With the reader signed in, the build selects the project's read
+      # configuration for the bucket BAZEL_CACHE_BUCKET holds and Bazel reads
+      # with the reader's file: ProtoLake passes the selection only when the
+      # lake's .bazelrc.cohub-cache points at that bucket, and otherwise
+      # builds without the cache and says why. Without the reader the build
+      # selects ci, the lake's own cache, as the CI account. Either way
+      # ProtoLake turns off the upload of locally run results while a
+      # registry token is set.
       - name: Publish bundle
+        env:
+          PROTOLAKE_BAZEL_CONFIG: >-
+            ${{ steps.cache-auth.outputs.credentials_file_path != ''
+            && format('cohub-cache@{0}', vars.BAZEL_CACHE_BUCKET) || 'ci' }}
+          CACHE_READER_CREDENTIALS: ${{ steps.cache-auth.outputs.credentials_file_path }}
         run: |
           AR_TOKEN="$(gcloud auth print-access-token)"
+          if [ -n "$CACHE_READER_CREDENTIALS" ]; then
+            export GOOGLE_APPLICATION_CREDENTIALS="$CACHE_READER_CREDENTIALS"
+          fi
           PROTOLAKE_IMAGE="${{ env.PROTOLAKE_IMAGE }}" \
-          PROTOLAKE_BAZEL_CONFIG=ci \
           MAVEN_REPO="https://${{ vars.GCP_REGION }}-maven.pkg.dev/${{ vars.GCP_PROJECT_ID }}/maven-internal" \
           PYPI_REPO="https://${{ vars.GCP_REGION }}-python.pkg.dev/${{ vars.GCP_PROJECT_ID }}/python-internal/" \
           REGISTRY_TOKEN="${AR_TOKEN}" \

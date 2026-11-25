@@ -51,6 +51,18 @@ import java.util.stream.Stream;
  * only a bundle whose sole release was exactly the birth version re-proposes
  * it (tag {@code already_exists} → the recycled-release-PR recovery).
  *
+ * <p>The two workflows that build, {@code release.yml} and {@code publish-bundle.yml},
+ * follow the job contract of a cohub project's Bazel cache. While the repository holds the
+ * cache's variables ({@code BAZEL_CACHE_BUCKET} and the two cache accounts, which cohub's
+ * base-deploy sets), the regenerate job signs in as the cache's writer on main and as its
+ * reader on any other ref, and the publish jobs, which pass registry tokens to their actions,
+ * keep their CI sign-in for the token and hand Bazel the reader's credentials. Each selects
+ * the project's configuration with the bucket the variable holds, which the runner passes
+ * only when the lake's rendered file names that bucket ({@code BazelConfigSelection}). With
+ * the variables unset each job signs in as the CI account and selects {@code ci}, the lake's
+ * own {@code config.remote_cache}. A lake seeded before this contract keeps its workflows and
+ * takes it by hand.
+ *
  * <p>Why one workflow instead of a separate tag-triggered publish: refs (tags,
  * commits) created by the default {@code GITHUB_TOKEN} do NOT trigger downstream
  * workflows
@@ -113,6 +125,8 @@ public class ReleasePleaseScaffolding {
         // Workflow YAMLs are static — they're plain GitHub Actions files containing
         // bash `${...}` and Actions `${{...}}` syntax that conflicts with Qute's
         // expression syntax. Copy raw rather than render.
+        // Seeded only when absent: a lake created earlier keeps its workflows, and takes
+        // a later template's changes (the cache's job contract) by hand.
         Files.createDirectories(lakePath.resolve(".github").resolve("workflows"));
         copyResourceIfNotExists("release-please/release.yml",
                 lakePath.resolve(RELEASE_WORKFLOW));

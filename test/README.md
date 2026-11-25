@@ -48,7 +48,7 @@ test/
 │   ├── container.py              fixture lake and one publish, inside the image under test
 │   ├── recorder.py               the cache recorder (counts only), inside the same image
 │   ├── bazel-shim.sh             records each Bazel invocation, ProtoLake's and nested ones, salts and tags it
-│   ├── selftest.py               the recorder's counts and the driver's checks, offline (Rf6HarnessTest)
+│   ├── selftest.py               the recorder's counts, the driver's checks and the shim's records, offline (Rf6HarnessTest)
 │   └── lake/rf6/                 the salted aspect copied into the fixture lake
 └── runner/
     └── Dockerfile         karate-runner image build context

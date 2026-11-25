@@ -77,6 +77,15 @@ Bundle versions are bumped automatically based on
 `feat:` / `fix:` commit messages. See the cross-cutting design doc:
 [`internal-lib-versioning/index.md`](https://github.com/cohub-space/cohub-knowledge/blob/main/docs/designs/cross-cutting/internal-lib-versioning/index.md).
 
+The seeded workflows build with the lake's own remote cache
+(`config.remote_cache` in `lake.yaml`, the `ci` configuration), signed in
+as the CI account. In a cohub project whose Bazel cache is on,
+base-deploy also sets `BAZEL_CACHE_BUCKET` and the cache's two accounts
+on the repository, and the same workflows then use the project's cache:
+the release workflow's regenerate job writes it on `main`, and the
+publish jobs, which pass the registry token to their actions, only read
+it. A lake seeded earlier keeps its workflows and takes this by hand.
+
 **Manual flag-based.** For ad-hoc publishes:
 
 ```bash

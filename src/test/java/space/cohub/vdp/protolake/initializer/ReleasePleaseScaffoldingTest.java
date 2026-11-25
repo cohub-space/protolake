@@ -177,6 +177,33 @@ class ReleasePleaseScaffoldingTest extends InitializerTestBase {
         }
     }
 
+    /**
+     * The workflows are the lake's own once seeded: a lake created before a
+     * template changed keeps the file it has (the cache's job contract reaches
+     * it by hand), and only a missing one is written, byte for byte the
+     * template SeededWorkflowCacheContractTest reads.
+     */
+    @Test
+    void anExistingWorkflowIsKept_andAMissingOneIsSeededFromItsTemplate() throws Exception {
+        Path workflows = Files.createDirectories(lakePath.resolve(".github/workflows"));
+        String own = "# the lake's own\nname: release\n";
+        for (String kept : List.of("release.yml", "publish-bundle.yml")) {
+            String seeded = kept.equals("release.yml") ? "publish-bundle.yml" : "release.yml";
+            Files.writeString(workflows.resolve(kept), own);
+            Files.deleteIfExists(workflows.resolve(seeded));
+
+            scaffolding.generate(lake);
+
+            assertThat(Files.readString(workflows.resolve(kept))).as("%s, already in the lake", kept)
+                    .isEqualTo(own);
+            try (InputStream in = getClass().getResourceAsStream("/templates/release-please/" + seeded)) {
+                assertThat(in).as(seeded).isNotNull();
+                assertThat(Files.readAllBytes(workflows.resolve(seeded))).as("%s, seeded", seeded)
+                        .isEqualTo(in.readAllBytes());
+            }
+        }
+    }
+
     @Test
     void freshSeedsBootstrapPlusPin_releasedSeedsVerbatim_pinRemovedOnceShipped()
             throws Exception {

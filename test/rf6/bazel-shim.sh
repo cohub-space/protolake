@@ -11,10 +11,14 @@
 # (inv-<n>.bep.json), both right after the command word so the caller's own options keep
 # their order and the last word. In warm-up mode it appends --remote_cache= last, so no
 # invocation of the warm-up pass, which fills the repository cache, reaches a remote cache.
+#
+# RF6_OUT and RF6_REAL are for selftest.py, which runs this file outside the image against a
+# stub; the harness sets neither. Empty arrays are expanded with the + form so the file also
+# runs under bash 3.2 (macOS), where set -u refuses a bare expansion of one.
 set -u
 
-out=/rf6-out
-real=/usr/local/bin/bazel
+out="${RF6_OUT:-/rf6-out}"
+real="${RF6_REAL:-/usr/local/bin/bazel}"
 run_id="${RF6_RUN:-rf6}"
 pass_id="${RF6_PASS:-p}"
 
@@ -69,12 +73,12 @@ new=("${args[@]:0:at+1}" "${extra[@]}")
 placed=0
 for a in "${args[@]:at+1}"; do
     if [ "$placed" = 0 ] && [ "$a" = "--" ]; then
-        new+=("${last[@]}")
+        new+=(${last[@]+"${last[@]}"})
         placed=1
     fi
     new+=("$a")
 done
 if [ "$placed" = 0 ]; then
-    new+=("${last[@]}")
+    new+=(${last[@]+"${last[@]}"})
 fi
 exec "$real" "${new[@]}"

@@ -8,14 +8,21 @@ network beyond one loopback socket.
       check_pass over made-up captures of one pass: a Bazel that a process ProtoLake started
       found on its PATH is checked like ProtoLake's own invocations, ProtoLake's report is
       counted against its own invocations only, and an uploading control needs a stored upload
+  python3 -I -B test/rf6/selftest.py shim
+      bazel-shim.sh itself, under the two names container.py installs it as, in front of a
+      stub for the real bazel: what it records of an invocation ProtoLake starts and of one a
+      process under it starts by name, and where it puts its own options
 
 Prints `RF6-SELFTEST-OK <part>` and exits 0 when every check holds, or prints each failed
-check and exits 1. Rf6HarnessTest runs both parts in the unit suite.
+check and exits 1. Rf6HarnessTest runs the three parts in the unit suite.
 """
 
 import json
+import os
 import pathlib
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +30,7 @@ import threading
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I leaves the script's own folder off the path
 
+import container  # noqa: E402
 import recorder  # noqa: E402
 import run_case5  # noqa: E402
 
@@ -227,11 +235,93 @@ def checks_part(scratch):
           "an uploading control whose uploads were only attempted is not caught: %s" % failures)
 
 
+# --- the shim -------------------------------------------------------------------------------
+
+# Stands in for the real bazel: records the arguments the shim hands on, in order. For `run`
+# it then starts a Bazel by name, as a binary under `bazel run` does with the PATH the client
+# was given.
+STUB_REAL = """#!/bin/bash
+n=$(( $(cat "$RF6_STUB/.n" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$RF6_STUB/.n"
+printf '%s\\n' "$@" > "$RF6_STUB/real-$n.argv"
+if [ "$1" = run ]; then
+    bazel build //nested:target --keep_going || exit 1
+fi
+"""
+
+
+def lines(path):
+    return path.read_text().split("\n")[:-1] if path.exists() else None
+
+
+def shim_part(scratch):
+    out, stub, lake = scratch / "out", scratch / "stub", scratch / "lake"
+    # The two names container.py installs the shim under: ProtoLake's command, and `bazel` on its PATH.
+    installed = scratch / "install" / container.SHIM.name
+    on_path = scratch / "bin" / container.PATH_SHIM.name
+    for folder in (out, stub, lake / "rf6", installed.parent, on_path.parent):
+        folder.mkdir(parents=True)
+    for shim in (installed, on_path):
+        shutil.copyfile(HERE / "bazel-shim.sh", shim)
+        os.chmod(shim, 0o755)
+    real = stub / "real-bazel"
+    real.write_text(STUB_REAL)
+    os.chmod(real, 0o755)
+
+    env = dict(os.environ, RF6_OUT=str(out), RF6_REAL=str(real), RF6_STUB=str(stub), RF6_RUN="r", RF6_PASS="p07",
+               PATH=str(on_path.parent) + os.pathsep + os.environ.get("PATH", os.defpath))
+    env.pop("RF6_MODE", None)
+
+    def run(argv, **more):
+        done = subprocess.run(argv, cwd=str(lake), env=dict(env, **more), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        check(done.returncode == 0, "%s exited %d: %s" % (argv[:2], done.returncode, done.stdout.decode()[-400:]))
+
+    def header(ordinal):
+        return "--remote_cache_header=x-rf6-invocation=p07.%d" % ordinal
+
+    def events(seq):
+        return "--build_event_json_file=%s/inv-%d.bep.json" % (out, seq)
+
+    def kept(seq, argv, via, ordinal):
+        got = (lines(out / ("inv-%d.argv" % seq)), lines(out / ("inv-%d.via" % seq)),
+               lines(out / ("inv-%d.ordinal" % seq)))
+        want = (argv, [via], None if ordinal is None else [str(ordinal)])
+        check(got == want, "invocation %d: recorded %s, expected %s" % (seq, got, want))
+
+    def handed_on(n, argv):
+        got = lines(stub / ("real-%d.argv" % n))
+        check(got == argv, "the real bazel's call %d: got %s, expected %s" % (n, got, argv))
+
+    # ProtoLake's own run, by the install name. The stub then runs `bazel build` by name, which
+    # the PATH resolves to the second install: the nested invocation.
+    own = ["run", "--nokeep_going", "//svc:publish", NO_UPLOAD]
+    run([str(installed)] + own)
+    kept(1, own, "protolake", 1)
+    kept(2, ["build", "//nested:target", "--keep_going"], "path", 2)
+    # The shim's options come right after the command word: the caller's keep their order and the last word.
+    handed_on(1, ["run", header(1), events(1), "--nokeep_going", "//svc:publish", NO_UPLOAD])
+    handed_on(2, ["build", header(2), events(2), "//nested:target", "--keep_going"])
+    check(lines(lake / "rf6" / "miss.txt") == ["r miss p07 2"], "the nested build's salt: %s"
+          % lines(lake / "rf6" / "miss.txt"))
+
+    # A command that cannot build is recorded and handed on as it was.
+    run([on_path.name, "info", "bazel-bin"])
+    kept(3, ["info", "bazel-bin"], "path", None)
+    handed_on(3, ["info", "bazel-bin"])
+
+    # Warm-up mode: no remote cache, placed last among the options, before "--".
+    warm = ["build", "--jobs=4", NO_UPLOAD, "--", "//..."]
+    run([str(installed)] + warm, RF6_MODE="warmup")
+    kept(4, warm, "protolake", 3)
+    handed_on(4, ["build", header(3), events(4), "--jobs=4", NO_UPLOAD, "--remote_cache=", "--", "//..."])
+
+
 def main():
-    parts = {"recorder": recorder_part, "checks": checks_part}
+    parts = {"recorder": recorder_part, "checks": checks_part, "shim": shim_part}
     part = sys.argv[1] if len(sys.argv) == 2 else ""
     if part not in parts:
-        print("usage: selftest.py recorder|checks", file=sys.stderr)
+        print("usage: selftest.py recorder|checks|shim", file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory(prefix="rf6-selftest-") as scratch:
         parts[part](pathlib.Path(scratch))
