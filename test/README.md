@@ -43,9 +43,28 @@ test/
 │   └── test_foreign_owner.sh     protolake's git in a lake another user owns
 ├── fixtures/
 │   └── test-protos/       proto fixtures (company_a + company_b, api_demo for the API specs)
+├── rf6/                   E11 case 5: what a token-forwarding build sends to a cache recorder
+│   ├── run_case5.py              host driver: the crossing, the checks, record.json
+│   ├── container.py              fixture lake and one publish, inside the image under test
+│   ├── recorder.py               the cache recorder (counts only), inside the same image
+│   ├── bazel-shim.sh             records each Bazel invocation, salts and tags it
+│   └── lake/rf6/                 the salted aspect copied into the fixture lake
 └── runner/
     └── Dockerfile         karate-runner image build context
 ```
+
+## Cache recorder case (RF6)
+
+`test/rf6/run_case5.py --image <repo>@sha256:<digest> --out <empty dir>` runs the
+image under test, by digest (a local build's `sha256:<image id>` works too), against a
+local cache recorder: each `PROTOLAKE_BAZEL_CONFIG` selection under each registry-token
+state, one `protolake publish` of a fixture lake per pair. It checks that a build which
+forwards a token ends every Bazel invocation that can build with
+`--remote_upload_local_results=false` and attempts no upload, and that the uploading
+controls do upload. It writes `record.json` and the captures to `--out`. It needs Docker
+with network access (Bazel modules, toolchains, npm; protolake-gazelle from GitHub unless
+`--gazelle-source <checkout>`), `openssl` and Python 3.8+. A full run is about 36 passes.
+`--selections` and `--states` run part of it, and such a run exits 3.
 
 ## Legacy suites
 
