@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -484,6 +485,28 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         assertFileDoesNotContain(lakePath.resolve(".bazelrc.remote-cache"),
             "--remote_cache="
         );
+    }
+
+    @Test
+    void testBazelrcTryImportsProjectCacheFile() throws IOException {
+        Lake lake = createTestLake("project-cache-lake");
+        Path lakePath = basePath.resolve("project-cache-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        // A new lake's .bazelrc imports the project cache file beside the lake.yaml one, once,
+        // with try-import: Bazel skips a try-imported file that is missing, where a plain import
+        // of a missing file is fatal.
+        List<String> lines = Files.readAllLines(lakePath.resolve(".bazelrc"));
+        assertThat(lines).contains("try-import %workspace%/.bazelrc.remote-cache");
+        assertThat(lines.stream()
+                .filter(line -> !line.strip().startsWith("#") && line.contains(".bazelrc.cohub-cache")))
+            .containsExactly("try-import %workspace%/.bazelrc.cohub-cache");
+
+        // ProtoLake never writes the file itself (the cohub engine renders it), so every lake
+        // it creates starts in the missing-file case and builds as before.
+        assertThat(lakePath.resolve(".bazelrc.cohub-cache")).doesNotExist();
     }
 
     // Helper method to create a test lake

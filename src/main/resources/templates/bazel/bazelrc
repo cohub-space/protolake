@@ -62,3 +62,9 @@ build --experimental_convenience_symlinks=normal
 # Remote cache configuration (generated from lake.yaml remote_cache settings)
 # Activate with: --config=ci (or set PROTOLAKE_BAZEL_CONFIG=ci)
 try-import %workspace%/.bazelrc.remote-cache
+
+# Project cache configuration: the file the cohub engine renders while the
+# project's Bazel cache entry names a bucket (GCP projects only). It defines
+# two configurations, cohub-cache (read) and cohub-cache-write. try-import
+# skips a missing file, so a lake without it builds as before.
+try-import %workspace%/.bazelrc.cohub-cache
