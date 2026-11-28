@@ -60,8 +60,9 @@ import java.util.stream.Stream;
  * the project's configuration with the bucket the variable holds, which the runner passes
  * only when the lake's rendered file names that bucket ({@code BazelConfigSelection}). With
  * the variables unset each job signs in as the CI account and selects {@code ci}, the lake's
- * own {@code config.remote_cache}. A lake seeded before this contract keeps its workflows and
- * takes it by hand.
+ * own {@code config.remote_cache} (the regenerate job only with workload identity: without
+ * {@code WIF_PROVIDER} it signs in nowhere and selects nothing). A lake seeded before this
+ * contract keeps its workflows and takes it by hand.
  *
  * <p>Why one workflow instead of a separate tag-triggered publish: refs (tags,
  * commits) created by the default {@code GITHUB_TOKEN} do NOT trigger downstream

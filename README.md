@@ -79,9 +79,11 @@ Bundle versions are bumped automatically based on
 
 The seeded workflows build with the lake's own remote cache
 (`config.remote_cache` in `lake.yaml`, the `ci` configuration), signed in
-as the CI account. In a cohub project whose Bazel cache is on,
-base-deploy also sets `BAZEL_CACHE_BUCKET` and the cache's two accounts
-on the repository, and the same workflows then use the project's cache:
+as the CI account; without `WIF_PROVIDER` the regenerate job signs in
+nowhere and selects no cache configuration. In a cohub project whose
+Bazel cache is on, base-deploy also sets `BAZEL_CACHE_BUCKET` and the
+cache's two accounts on the repository, and the same workflows then use
+the project's cache:
 the release workflow's regenerate job writes it on `main`, and the
 publish jobs, which pass the registry token to their actions, only read
 it. A lake seeded earlier keeps its workflows and takes this by hand.

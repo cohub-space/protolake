@@ -19,7 +19,8 @@
 # that build use the project's cache in place of the lake's own (lake.yaml's
 # config.remote_cache); the comment at each job's sign-in says how. Leave
 # them unset in a lake used without cohub: each job then signs in as the CI
-# account and selects ci.
+# account and selects ci (the regenerate job only with workload identity:
+# without WIF_PROVIDER it signs in nowhere and selects nothing).
 name: release
 
 on:
@@ -271,7 +272,8 @@ jobs:
       # BAZEL_CACHE_BUCKET holds: ProtoLake passes it to Bazel only when the
       # lake's .bazelrc.cohub-cache points at that bucket, and otherwise
       # builds without the cache and says why. With the variables unset the
-      # job signs in as the CI account and selects ci, the lake's own cache.
+      # job of a lake with workload identity signs in as the CI account and
+      # selects ci, the lake's own cache.
       # The sign-in here and the selection in the build step take the same
       # branch for the same variables: change them together.
       - if: vars.WIF_PROVIDER != ''
