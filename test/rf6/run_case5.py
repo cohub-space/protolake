@@ -19,7 +19,9 @@ effective selection and cache address; with a token forwarded, the no-upload opt
 reads, and no upload attempt at all; with neither, a read and an upload the recorder stored
 and answered in the control, and no attempt from the read profile as rendered. Per pass:
 ProtoLake's report, once for each invocation it started itself that can build, naming only
-the forwarded variables; the selection line. Every captured file (arguments, build events,
+the forwarded variables; the selection line. A request the recorder counted outside those
+checks fails the run: one tagged for an invocation the shim did not record, one no pass's
+read returned, one with no tag. Every captured file (arguments, build events,
 logs, the recorder's counts) is searched for the token values, which are random per run
 and never written down.
 
@@ -228,6 +230,17 @@ def total(rows, method=None, status=None, kind=None):
                and (status is None or r["status"] == status) and (kind is None or r["kind"] == kind))
 
 
+def unjudged(counts, judged):
+    """The tagged rows whose tag is not in `judged`: requests of an invocation no check read."""
+    return [row for row in counts if row["invocation"] != "-" and row["invocation"] not in judged]
+
+
+def unread(final, read):
+    """The tagged rows the recorder holds at the end that no pass's read returned as they are:
+    a tag no pass asked for, or a count that grew after its pass was read."""
+    return [row for row in final if row["invocation"] != "-" and row not in read]
+
+
 # --- the checks of one pass ---------------------------------------------------------------
 
 def check_pass(spec, pass_dir, exit_code, counts, log_lines):
@@ -323,6 +336,15 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
             "requests": [{k: r[k] for k in ("scheme", "prefix", "kind", "method", "status", "count")}
                          for r in rows],
         })
+
+    # A tagged request belongs to an invocation checked above. One whose tag no recorded
+    # invocation carries (the shim's record of it is missing) cannot be checked, so it fails
+    # the pass whatever it asked for.
+    judged = {"%s.%s" % (pid, inv["ordinal"]) for inv in builds if inv["ordinal"] is not None}
+    for tag in sorted({r["invocation"] for r in unjudged(counts, judged)}):
+        orphan = requests_for(counts, tag)
+        fail("coverage: %d cache request(s), %d of them upload attempt(s), tagged %s, an invocation the shim"
+             " did not record" % (total(orphan), total(orphan, "PUT"), tag))
 
     reports = [l for l in log_lines if REPORT in l]
     if forwarded:
@@ -577,6 +599,7 @@ def main():
     record = {"case": "E11 case 5 (RF6)", "run": run.run_id, "complete": complete,
               "selections": selections, "states": states, "passes": [], "failures": []}
     exit_code = 0
+    read = []  # every row a pass's read of the recorder returned
     try:
         record["image"] = run.inspect_image()
         run.make_tls()
@@ -594,6 +617,7 @@ def main():
                 record["passes"].append({"id": spec["id"], "role": "warmup", "exit_code": code})
                 continue
             counts = run.counts(spec["id"])
+            read.extend(counts)
             (pass_dir / "recorder-counts.json").write_text(json.dumps(counts, indent=1, sort_keys=True))
             unattributed = [r for r in counts if r["invocation"] == "-"]
             entry, failures = check_pass(spec, pass_dir, code, counts, log_lines)
@@ -607,6 +631,15 @@ def main():
         if unattributed_total:
             record["failures"].append("coverage: %d cache request(s) carried no invocation header (or failed TLS)"
                                       % unattributed_total)
+        # Each pass was checked on the rows the recorder returned for its id. Whatever else the
+        # recorder holds at the end was read by no pass, so no check above saw it.
+        final = run.counts("")
+        (out / "work" / "recorder-counts-final.json").write_text(json.dumps(final, indent=1, sort_keys=True))
+        stray = unread(final, read)
+        if stray:
+            record["failures"].append("coverage: the recorder ends with %d row(s) of requests that no pass's read"
+                                      " returned, tagged %s (work/recorder-counts-final.json)"
+                                      % (len(stray), ", ".join(sorted({r["invocation"] for r in stray}))))
     except SetupError as error:
         record["setup_error"] = str(error)
         exit_code = 2

@@ -16,8 +16,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * The E11 case-5 harness's own logic, offline ({@code test/rf6/selftest.py}; the case itself
  * needs Docker and runs by hand, test/README.md). The recorder counts every PUT as an attempt
  * and a successful upload only once it stored the whole body and answered; the driver checks a
- * Bazel that a process ProtoLake started found on its PATH like ProtoLake's own invocations, and
- * counts ProtoLake's report against its own invocations only; and the shim, run in front of a
+ * Bazel that a process ProtoLake started found on its PATH like ProtoLake's own invocations,
+ * counts ProtoLake's report against its own invocations only, and fails a tagged request that
+ * belongs to no invocation the shim recorded; and the shim, run in front of a
  * stub for the real bazel, records an invocation ProtoLake starts and one a process under it
  * starts by name, each with how it was reached.
  *

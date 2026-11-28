@@ -7,7 +7,9 @@ network beyond one loopback socket.
   python3 -I -B test/rf6/selftest.py checks
       check_pass over made-up captures of one pass: a Bazel that a process ProtoLake started
       found on its PATH is checked like ProtoLake's own invocations, ProtoLake's report is
-      counted against its own invocations only, and an uploading control needs a stored upload
+      counted against its own invocations only, an uploading control needs a stored upload,
+      and a request tagged for an invocation the shim did not record fails the pass; then
+      the run's last read of the recorder, which fails a row no pass's read returned
   python3 -I -B test/rf6/selftest.py shim
       bazel-shim.sh itself, under the two names container.py installs it as, in front of a
       stub for the real bazel: what it records of an invocation ProtoLake starts and of one a
@@ -176,12 +178,18 @@ def bep_events(upload):
     ]
 
 
-def run_pass(scratch, pid, state, invocations, log_lines):
+def row(invocation, method, status, count=1):
+    return {"invocation": invocation, "scheme": "http", "prefix": "default", "kind": "ac", "method": method,
+            "status": status, "count": count}
+
+
+def run_pass(scratch, pid, state, invocations, log_lines, stray=()):
     """check_pass's failures over a pass whose shim captured `invocations`: (argv, via or None,
-    the upload setting its build events show, the recorder's extra (method, status) rows)."""
+    the upload setting its build events show, the recorder's extra (method, status) rows).
+    `stray` are recorder rows beside the ones of those invocations."""
     pass_dir = scratch / pid
     pass_dir.mkdir()
-    counts = []
+    counts = list(stray)
     ordinal = 0
     for seq, (argv, via, upload, extra) in enumerate(invocations, 1):
         (pass_dir / ("inv-%d.argv" % seq)).write_text("\n".join(argv) + "\n")
@@ -193,8 +201,7 @@ def run_pass(scratch, pid, state, invocations, log_lines):
         (pass_dir / ("inv-%d.ordinal" % seq)).write_text("%d\n" % ordinal)
         (pass_dir / ("inv-%d.bep.json" % seq)).write_text("".join(json.dumps(e) + "\n" for e in bep_events(upload)))
         for method, status in [("GET", "200"), ("GET", "404")] + extra:
-            counts.append({"invocation": "%s.%d" % (pid, ordinal), "scheme": "http", "prefix": "default",
-                           "kind": "ac", "method": method, "status": status, "count": 1})
+            counts.append(row("%s.%d" % (pid, ordinal), method, status))
     spec = {"id": pid, "role": "crossing", "selection": "none", "state": state, "variant": "control"}
     return run_case5.check_pass(spec, pass_dir, 0, counts, log_lines)[1]
 
@@ -233,6 +240,33 @@ def checks_part(scratch):
     failures = run_pass(scratch, "p07", "neither", attempted, [])
     check(len(failures) == 5 and all("made no successful upload in its uploading control" in f for f in failures),
           "an uploading control whose uploads were only attempted is not caught: %s" % failures)
+
+    # Requests tagged for an ordinal no captured invocation carries: a Bazel whose record the
+    # shim did not leave. The pass is otherwise p02 (with a token) and p06 (the control).
+    failures = run_pass(scratch, "p08", "REGISTRY_TOKEN", own + [nested], [REPORT] * 5,
+                        stray=[row("p08.9", "PUT", "attempt", 3)])
+    check(len(failures) == 1 and "coverage: 3 cache request(s), 3 of them upload attempt(s), tagged p08.9, an"
+          " invocation the shim did not record" in failures[0],
+          "upload attempts tagged for an invocation the shim did not record are not caught: %s" % failures)
+
+    failures = run_pass(scratch, "p09", "neither", stored, [], stray=[row("p09.9", "GET", "200", 2)])
+    check(len(failures) == 1 and "coverage: 2 cache request(s), 0 of them upload attempt(s), tagged p09.9, an"
+          " invocation the shim did not record" in failures[0],
+          "reads tagged for an invocation the shim did not record are not caught: %s" % failures)
+
+    # A request with no tag is main's to fail, once for the run, never this check's.
+    failures = run_pass(scratch, "p10", "REGISTRY_TOKEN", own + [nested], [REPORT] * 5,
+                        stray=[row("-", "PUT", "attempt")])
+    check(failures == [], "an untagged request, which the run fails once at its end: %s" % failures)
+
+    # The run's last read of the recorder: every tagged row is one a pass's read returned.
+    read = [row("p02.1", "GET", "200"), row("p02.1", "GET", "404"), row("-", "GET", "200")]
+    check(run_case5.unread(list(read), read) == [], "rows every pass's read returned: %s"
+          % run_case5.unread(list(read), read))
+    late = [row("p99.1", "PUT", "attempt"), row("p02.1", "GET", "200", 2), row("-", "GET", "200", 5)]
+    check(run_case5.unread(read + late, read) == late[:2],
+          "a tag no pass read, or a count that grew after its pass was read, is not caught: %s"
+          % run_case5.unread(read + late, read))
 
 
 # --- the shim -------------------------------------------------------------------------------
