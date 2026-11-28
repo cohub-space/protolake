@@ -1,5 +1,6 @@
 package space.cohub.vdp.protolake.initializer;
 
+import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -9,6 +10,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -16,6 +18,7 @@ import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The job contract of a cohub project's Bazel cache, in the two workflows a lake is seeded with
@@ -53,6 +56,9 @@ class SeededWorkflowCacheContractTest {
     private static final String CI_ACCOUNT = "vars.CI_SERVICE_ACCOUNT";
     private static final String REGENERATE_SELECTED = "(vars.WIF_PROVIDER != '' && 'ci' || '')";
     private static final String PUBLISH_SELECTED = "'ci'";
+
+    /** Part of both names ProtoLake forwards, REGISTRY_TOKEN and NPM_REGISTRY_TOKEN. */
+    private static final String TOKEN = "REGISTRY_TOKEN";
 
     @Test
     void theWriteConfiguration_isNamedOnlyInTheRegenerateJob() throws Exception {
@@ -94,6 +100,78 @@ class SeededWorkflowCacheContractTest {
         }
         assertThat(tokenSteps).as("the steps that pass a registry token to the build").containsExactly(
                 RELEASE + " publish / Publish bundle", PUBLISH_BUNDLE + " publish / Publish bundle");
+    }
+
+    /**
+     * A registry token reaches a job's builds from every place the workflow can set their
+     * environment: a step of the job, the job, its container, or the workflow. The test above
+     * sees a step's own text only, so this one reads the whole job and the workflow around the
+     * jobs: a job a token reaches never names the write configuration.
+     */
+    @Test
+    void noJobARegistryTokenReaches_namesTheWriteConfiguration() throws Exception {
+        List<String> reached = new ArrayList<>();
+        for (String workflow : List.of(RELEASE, PUBLISH_BUNDLE)) {
+            JsonNode tree = tree(workflow);
+            assertThat(envsThatAreNotMappings(tree)).as("%s: an env whose names cannot be read", workflow).isEmpty();
+            for (String job : jobsATokenReaches(tree)) {
+                reached.add(workflow + " " + job);
+                assertThat(tree.path("jobs").path(job).toString())
+                        .as("the %s job of %s, which a registry token reaches", job, workflow).doesNotContain(WRITE);
+            }
+        }
+        assertThat(reached).as("the jobs a registry token reaches")
+                .containsExactly(RELEASE + " publish", PUBLISH_BUNDLE + " publish");
+    }
+
+    /** {@link #jobsATokenReaches} over made-up workflows, one per place that sets a job's environment. */
+    @Test
+    void aRegistryToken_reachesAJobFromAStep_theJob_itsContainer_andTheWorkflow() throws Exception {
+        String build = "      - run: ./protolakew build\n";
+        Map<String, String> places = new LinkedHashMap<>();
+        places.put("a step's env", workflow("", "", build + "        env:\n          NPM_REGISTRY_TOKEN: t\n"));
+        places.put("a step's script", workflow("", "", "      - run: REGISTRY_TOKEN=t ./protolakew build\n"));
+        places.put("an earlier step's script",
+                workflow("", "", "      - run: echo REGISTRY_TOKEN=t >> $GITHUB_ENV\n" + build));
+        places.put("the job's env", workflow("", "    env:\n      REGISTRY_TOKEN: t\n", build));
+        places.put("the job's container",
+                workflow("", "    container:\n      image: i\n      env:\n        REGISTRY_TOKEN: t\n", build));
+        places.put("the workflow's env", workflow("env:\n  NPM_REGISTRY_TOKEN: t\n", "", build));
+        for (Map.Entry<String, String> place : places.entrySet()) {
+            assertThat(jobsATokenReaches(parse(place.getValue()))).as(place.getKey()).containsExactly("build");
+        }
+
+        assertThat(jobsATokenReaches(parse(workflow("env:\n  A: b\n", "    env:\n      C: d\n", build))))
+                .as("no token anywhere").isEmpty();
+        String twoJobs = workflow("", "", build)
+                + "  publish:\n    steps:\n      - run: REGISTRY_TOKEN=t ./protolakew publish\n";
+        assertThat(jobsATokenReaches(parse(twoJobs))).as("a token in another job").containsExactly("publish");
+    }
+
+    /**
+     * The token clause reads names. An {@code env} that is an expression, a list or nothing gives
+     * none to read, and a key repeated in one mapping hides all but its last value, so both are
+     * refused where a token could otherwise pass unseen.
+     */
+    @Test
+    void anEnvWhoseNamesCannotBeRead_isRefused() throws Exception {
+        String build = "      - run: ./protolakew build\n";
+        Map<String, String> unreadable = new LinkedHashMap<>();
+        unreadable.put("the workflow", workflow("env:\n", "", build));
+        unreadable.put("job build", workflow("", "    env: ${{ fromJSON(vars.BUILD_ENV) }}\n", build));
+        unreadable.put("job build's container",
+                workflow("", "    container:\n      image: i\n      env: [A, B]\n", build));
+        unreadable.put("job build, step 1", workflow("", "", build + "        Env: ${{ vars.STEP_ENV }}\n"));
+        for (Map.Entry<String, String> one : unreadable.entrySet()) {
+            assertThat(envsThatAreNotMappings(parse(one.getValue()))).containsExactly(one.getKey());
+        }
+        assertThat(envsThatAreNotMappings(parse(workflow("env:\n  A: b\n",
+                "    env:\n      C: d\n    container:\n      image: i\n      env:\n        E: f\n",
+                build + "        env:\n          G: h\n")))).as("mappings at every level").isEmpty();
+
+        String repeated = workflow("", "    env:\n      REGISTRY_TOKEN: t\n    env:\n      A: b\n", build);
+        assertThatThrownBy(() -> parse(repeated)).isInstanceOf(IOException.class)
+                .hasMessageContaining("Duplicate field 'env'");
     }
 
     @Test
@@ -286,8 +364,65 @@ class SeededWorkflowCacheContractTest {
                 .orElseThrow(() -> new AssertionError("no step whose " + key + " is " + value));
     }
 
+    /**
+     * The jobs a registry token reaches: each job whose own text names one (the job's env, its
+     * container's, a step's env or script), and every job once the workflow names one outside
+     * its jobs (its env). Text, as everywhere here: a name counts wherever it stands.
+     */
+    private static List<String> jobsATokenReaches(JsonNode workflow) {
+        boolean everyJob = false;
+        for (Map.Entry<String, JsonNode> top : workflow.properties()) {
+            everyJob |= !top.getKey().equals("jobs") && top.getValue().toString().contains(TOKEN);
+        }
+        List<String> reached = new ArrayList<>();
+        for (Map.Entry<String, JsonNode> job : workflow.path("jobs").properties()) {
+            if (everyJob || job.getValue().toString().contains(TOKEN)) {
+                reached.add(job.getKey());
+            }
+        }
+        return reached;
+    }
+
+    /** Where a workflow gives {@code env}, in any letter case, something other than a mapping. */
+    private static List<String> envsThatAreNotMappings(JsonNode workflow) {
+        List<String> found = new ArrayList<>();
+        addIfEnvIsNotAMapping(found, "the workflow", workflow);
+        for (Map.Entry<String, JsonNode> job : workflow.path("jobs").properties()) {
+            String where = "job " + job.getKey();
+            addIfEnvIsNotAMapping(found, where, job.getValue());
+            addIfEnvIsNotAMapping(found, where + "'s container", job.getValue().path("container"));
+            int number = 0;
+            for (JsonNode step : job.getValue().path("steps")) {
+                addIfEnvIsNotAMapping(found, where + ", step " + ++number, step);
+            }
+        }
+        return found;
+    }
+
+    private static void addIfEnvIsNotAMapping(List<String> found, String where, JsonNode holder) {
+        for (Map.Entry<String, JsonNode> field : holder.properties()) {
+            if (field.getKey().equalsIgnoreCase("env") && !field.getValue().isObject()) {
+                found.add(where);
+            }
+        }
+    }
+
+    /** A made-up workflow: what stands before its jobs, then one job, build, with these keys and steps. */
+    private static String workflow(String beforeJobs, String jobKeys, String steps) {
+        return beforeJobs + "jobs:\n  build:\n    runs-on: ubuntu-24.04\n" + jobKeys + "    steps:\n" + steps;
+    }
+
     private static JsonNode tree(String workflow) throws IOException {
-        return new ObjectMapper(new YAMLFactory()).readTree(text(workflow));
+        return parse(text(workflow));
+    }
+
+    /**
+     * A workflow's YAML as a tree. A key repeated in one mapping is refused, as GitHub refuses
+     * it: Jackson alone keeps the last value and drops the others unseen.
+     */
+    private static JsonNode parse(String yaml) throws IOException {
+        YAMLFactory strict = YAMLFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
+        return new ObjectMapper(strict).readTree(yaml);
     }
 
     private static String text(String workflow) throws IOException {
