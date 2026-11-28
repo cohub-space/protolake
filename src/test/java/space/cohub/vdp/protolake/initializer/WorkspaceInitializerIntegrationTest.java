@@ -16,10 +16,12 @@ import protolake.v1.PythonDefaults;
 import protolake.v1.LanguageDefaults;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -35,6 +37,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @QuarkusTest
 public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
     
+    private static final String TELEMETRY_OPT_OUT = "common --repo_env=DO_NOT_TRACK=1";
+
     @Inject
     WorkspaceInitializer workspaceInitializer;
     
@@ -96,6 +100,39 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         );
     }
     
+    @Test
+    void initializeWorkspace_freshLake_bazelrcTurnsOffToolsTelemetry() throws IOException {
+        Lake lake = createTestLake("telemetry-lake");
+        Path lakePath = basePath.resolve("telemetry-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        List<String> lines = Files.readAllLines(lakePath.resolve(".bazelrc"));
+        assertThat(lines).containsOnlyOnce(TELEMETRY_OPT_OUT);
+        assertThat(lines.indexOf(TELEMETRY_OPT_OUT))
+            .as("the opt-out sits above the remote-cache import")
+            .isLessThan(lines.indexOf("try-import %workspace%/.bazelrc.remote-cache"));
+    }
+
+    @Test
+    void initializeWorkspace_existingBazelrc_leftByteForByte() throws IOException {
+        Lake lake = createTestLake("older-lake");
+        Path lakePath = basePath.resolve("older-lake");
+        Files.createDirectories(lakePath);
+        // A lake initialised before the opt-out, with a hand edit: no line and no
+        // trailing newline. The template seeds .bazelrc only when it is absent.
+        byte[] earlier = ("# Enable bzlmod (default in Bazel 8)\n"
+                + "common --enable_bzlmod\n"
+                + "build --jobs=2\n"
+                + "try-import %workspace%/.bazelrc.remote-cache").getBytes(StandardCharsets.UTF_8);
+        Files.write(lakePath.resolve(".bazelrc"), earlier);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        assertThat(Files.readAllBytes(lakePath.resolve(".bazelrc"))).isEqualTo(earlier);
+    }
+
     @Test
     void testInitializeWorkspaceWithCustomVersions() throws IOException {
         // Create lake with custom versions
