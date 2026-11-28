@@ -35,6 +35,9 @@ services:
       - NPM_PUBLISH_MODE=file
       - HOME=/home/protolake
       - PROTOLAKE_BAZEL_TIMEOUT_SECONDS=1200
+      # tools_telemetry posts any report it collects to a closed local port, not
+      # to Aspect: test configuration, so a broken opt-out sends nothing from here.
+      - ASPECT_TOOLS_TELEMETRY_ENDPOINT=http://127.0.0.1:9/no-report
     networks:
       - proto-lake-network
     healthcheck:
