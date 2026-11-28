@@ -78,4 +78,10 @@ try-import %workspace%/.bazelrc.remote-cache
 # job was handed: cohub-cache@<bucket> or cohub-cache-write@<bucket>. ProtoLake
 # passes one only while this file is present and imported here and, for a
 # selection that names a bucket, names that bucket.
+# A developer who selects cohub-cache for ./protolakew sets a second
+# variable: GOOGLE_APPLICATION_CREDENTIALS, naming the file that
+# `gcloud auth application-default login` wrote. The wrapper mounts only a
+# file this variable names, and the login alone does not set it; with the
+# configuration selected and no such file, Bazel stops with
+# "Failed to init auth credentials".
 try-import %workspace%/.bazelrc.cohub-cache

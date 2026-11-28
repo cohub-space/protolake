@@ -509,6 +509,29 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         assertThat(lakePath.resolve(".bazelrc.cohub-cache")).doesNotExist();
     }
 
+    @Test
+    void testBazelrcNamesBothVariablesADeveloperSetsToReadTheProjectCache() throws IOException {
+        Lake lake = createTestLake("project-cache-opt-in-lake");
+        Path lakePath = basePath.resolve("project-cache-opt-in-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        // Opting in takes two variables for ./protolakew, and the lake's own text names both:
+        // the selection alone leaves Bazel in the container with no credentials.
+        List<String> comments = Files.readAllLines(lakePath.resolve(".bazelrc")).stream()
+            .filter(line -> line.startsWith("#")).toList();
+        assertThat(String.join("\n", comments))
+            .contains("PROTOLAKE_BAZEL_CONFIG=cohub-cache", "GOOGLE_APPLICATION_CREDENTIALS");
+
+        // What the text rests on: the wrapper hands the selection on, and mounts a credentials
+        // file only when that variable names one.
+        assertFileContains(lakePath.resolve("protolakew"),
+            "-e \"PROTOLAKE_BAZEL_CONFIG=${PROTOLAKE_BAZEL_CONFIG}\"",
+            "-v \"${GOOGLE_APPLICATION_CREDENTIALS}:/tmp/gcloud-credentials.json:ro\"",
+            "-e \"GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcloud-credentials.json\"");
+    }
+
     // Helper method to create a test lake
     private Lake createTestLake(String name) {
         return Lake.newBuilder()
