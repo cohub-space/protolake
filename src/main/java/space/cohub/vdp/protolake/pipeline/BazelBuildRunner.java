@@ -48,7 +48,7 @@ public class BazelBuildRunner {
     @Inject
     BazelCommand bazelCommand;
 
-    @ConfigProperty(name = "protolake.build.bazel-options", defaultValue = "--jobs=4")
+    @ConfigProperty(name = "protolake.build.bazel-options")
     String defaultBazelOptions;
 
     // Allowed values for PROTOLAKE_BAZEL_CONFIG env var.
@@ -532,8 +532,8 @@ public class BazelBuildRunner {
     private static final Pattern ERROR_PREFIX = Pattern.compile("(?:\\(\\d{2}:\\d{2}:\\d{2}\\) )?ERROR: ");
     private static final Pattern COLOR = Pattern.compile("\u001b\\[[0-9;]*m");
 
-    // Bazel's ProcessPackageDirectory reports a skip only in this event. No flag or exit code
-    // reports it, so a Bazel version that rewords the event could let a skipped package through.
+    // Bazel 8.5.1's ProcessPackageDirectory reports a skip only in the console line. No flag,
+    // exit code or structured build event identifies it, so rewording the line could let a skip through.
     private static final Pattern SKIPPED_PACKAGE = Pattern.compile(
         "(?:Failed to get information about path|Failed to load package|Failed to list directory contents)"
             + ", for (.+?), skipping: (.+)", Pattern.DOTALL);
@@ -620,7 +620,7 @@ public class BazelBuildRunner {
 
     /**
      * The options every build of a lake passes, before its target patterns: the
-     * default options, the PROTOLAKE_BAZEL_CONFIG profile and the version
+     * configured options, the PROTOLAKE_BAZEL_CONFIG profile and the version
      * action_envs. Builds that agree on them share Bazel's analysis cache;
      * {@code --action_env} is part of the configuration, so a build without the
      * main build's values would discard it.
