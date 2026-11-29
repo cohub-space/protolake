@@ -94,6 +94,8 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         assertFileContains(lakePath.resolve(".bazelrc"),
             "common --enable_bzlmod"
         );
+        assertFileDoesNotContain(lakePath.resolve(".bazelrc"),
+            "--action_env=REGISTRY_TOKEN", "--action_env=NPM_REGISTRY_TOKEN");
     }
     
     @Test
