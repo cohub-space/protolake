@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * {@code protolake pin} renders the workspace, runs {@code bazel run @maven//:pin}
@@ -32,8 +33,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PinCommandTest {
 
-    private static final String PINNED = "{\"version\": \"2\", \"artifacts\": {\"pinned\": {}}}\n";
-    private static final String STALE = "{\"version\": \"2\", \"artifacts\": {\"stale\": {}}}\n";
+    private static final String PINNED = "{\"version\":\"3\",\"artifacts\":{},\"dependencies\":{},\"repositories\":{}}\n";
+    private static final String STALE = PINNED.replace("\"3\"", "\"2\"");
+    private static final String UNSUPPORTED = PINNED.replace("\"3\"", "3");
     private static final String HALF_WRITTEN = "{\"version\": \"2\", \"artifa";
 
     @TempDir
@@ -43,7 +45,9 @@ class PinCommandTest {
     private Path lock;
     private final List<String> steps = new ArrayList<>();
     private boolean resolveFails;
-    private boolean bazelFails;
+    private enum PinWrite { COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL }
+
+    private PinWrite write = PinWrite.COMPLETE;
     private boolean secondRenderFails;
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
@@ -80,8 +84,8 @@ class PinCommandTest {
                 "[protolake] The lake has no maven_install.json yet, so the pin starts from an empty one.",
                 "[protolake] Pinned the lake's Maven artifacts in maven_install.json,"
                         + " resolved from Maven Central (https://repo1.maven.org/maven2).",
-                "[protolake] Commit maven_install.json: builds then check each Maven artifact they download"
-                        + " against the sha256 it records.");
+                "[protolake] Commit maven_install.json. Builds then check each download from the lake's"
+                        + " @maven repository against its recorded SHA-256.");
     }
 
     @Test
@@ -98,9 +102,10 @@ class PinCommandTest {
         assertThat(lock).hasContent(PINNED);
     }
 
-    @Test
-    void halfWrittenLock_isEmptiedSoThePinCanRun() throws IOException {
-        Files.writeString(lock, HALF_WRITTEN);
+    @ParameterizedTest
+    @ValueSource(strings = {HALF_WRITTEN, "{\"version\":\"2\"}", "{\"dependency_tree\":{}}"})
+    void unrecognizedLockIsEmptiedSoThePinCanRun(String contents) throws IOException {
+        Files.writeString(lock, contents);
 
         int exit = pin();
 
@@ -110,7 +115,7 @@ class PinCommandTest {
                 "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock empty",
                 "render, lock " + PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] maven_install.json is not a lock rules_jvm_external can read,"
+                "[protolake] maven_install.json has no recognized Maven lock format,"
                         + " so the pin starts from an empty one.");
     }
 
@@ -125,7 +130,7 @@ class PinCommandTest {
         if (content != null) {
             Files.writeString(lock, content);
         }
-        bazelFails = true;
+        write = PinWrite.PARTIAL_FAILURE;
 
         int exit = pin();
 
@@ -135,7 +140,7 @@ class PinCommandTest {
         assertThat(steps.get(1)).startsWith("bazel run @maven//:pin in " + root + " with {REPIN=1}");
         String stderr = err.toString(StandardCharsets.UTF_8);
         assertThat(stderr).contains(
-                "[protolake] Pin failed: Bazel command failed with exit code 1",
+                "[protolake] Pin failed at " + lock + ": java.io.IOException: Bazel command failed with exit code 1",
                 "Error: coursier could not resolve io.grpc:grpc-api",
                 " MODULE.bazel is rendered again by the next build."
                         + " Run ./protolakew pin again once the cause above is fixed.");
@@ -149,6 +154,86 @@ class PinCommandTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "unsupported"})
+    void bazelSuccessWithoutALockFailsAndRestoresThePriorState(String initial) throws IOException {
+        if (initial.equals("unsupported")) {
+            Files.writeString(lock, UNSUPPORTED);
+        }
+        write = PinWrite.NOTHING;
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(steps).hasSize(2);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock
+                        + ": java.io.IOException: expected a rules_jvm_external lock in v1, v2 or v3 format");
+        assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("[protolake] Pinned", "[protolake] Commit");
+        if (initial.equals("unsupported")) {
+            assertThat(Files.readString(lock)).isEqualTo(UNSUPPORTED);
+        } else {
+            assertThat(lock).doesNotExist();
+        }
+    }
+
+    @Test
+    void unrecognizedBazelOutputRestoresThePreviousLock() throws IOException {
+        Files.writeString(lock, STALE);
+        write = PinWrite.INVALID_FORMAT;
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(steps).hasSize(2);
+        assertThat(Files.readString(lock)).isEqualTo(STALE);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("Could not verify the result of bazel run @maven//:pin",
+                "Put maven_install.json back as it was before the pin.");
+    }
+
+    @Test
+    void directoryAtLockPathReportsTheEntryAndTheReadFailure() throws IOException {
+        Files.createDirectory(lock);
+        IOException cause = assertThrows(IOException.class, () -> Files.readAllBytes(lock));
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(steps).isEmpty();
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] Pin failed at " + lock + ": " + cause, "[protolake] Nothing was changed.");
+    }
+
+    @Test
+    void rejectedLockKeptByTheFormatCheckCanBeRegeneratedAsDirected() throws IOException {
+        String rejected = STALE.replace("\"artifacts\":{}", "\"artifacts\":{\"g:a\":{}}");
+        Files.writeString(lock, rejected);
+        write = PinWrite.REJECT_CONTENTS;
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(Files.readString(lock)).isEqualTo(rejected);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] Pin failed at " + lock + ": java.io.IOException: invalid artifact entry",
+                "[protolake] maven_install.json is unchanged.",
+                "If rules_jvm_external rejected the contents of " + lock
+                        + ", delete that file and run ./protolakew pin to regenerate it.");
+
+        Files.delete(lock);
+        write = PinWrite.COMPLETE;
+        assertThat(pin()).as(output()).isZero();
+        assertThat(lock).hasContent(PINNED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void failedRestoreFollowsTheOriginalFailure(boolean bazelFailed) {
+        write = bazelFailed ? PinWrite.DIRECTORY_AND_FAIL : PinWrite.DIRECTORY;
+
+        assertThat(pin()).isEqualTo(1);
+        String stderr = err.toString(StandardCharsets.UTF_8);
+        String first = bazelFailed ? "[protolake] Pin failed at " + lock + ": java.io.IOException: copy failed"
+                : "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock + ": ";
+        String cleanup = "[protolake] Could not put maven_install.json back as it was before the pin at " + lock
+                + ": java.nio.file.DirectoryNotEmptyException";
+        assertThat(stderr).contains(first, cleanup);
+        assertThat(stderr.indexOf(first)).isLessThan(stderr.indexOf(cleanup));
+        assertThat(steps).hasSize(2);
+    }
+
     @Test
     void secondRenderFailure_exitsNonZero_andKeepsTheNewLock() throws IOException {
         secondRenderFails = true;
@@ -159,7 +244,8 @@ class PinCommandTest {
         assertThat(steps).hasSize(3);
         assertThat(lock).hasContent(PINNED);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] The pin wrote maven_install.json, but rendering the workspace again failed: disk full\n",
+                "[protolake] The pin wrote maven_install.json, but rendering the workspace again failed at "
+                        + root + ": java.io.IOException: disk full\n",
                 "[protolake] The next build renders MODULE.bazel with the lock; commit maven_install.json.");
     }
 
@@ -173,14 +259,24 @@ class PinCommandTest {
         assertThat(steps).isEmpty();
         assertThat(lock).doesNotExist();
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] Pin failed: No lake.yaml found in " + root + "\n",
+                "[protolake] Pin failed at " + root.resolve("lake.yaml") + ": java.io.IOException: No lake.yaml found in "
+                        + root + "\n",
                 "[protolake] Nothing was changed.");
     }
 
     @Test
-    void isLock_acceptsAJsonObjectWithALockMarker_only() {
+    void isLock_recognizesTheSupportedFormats() {
         assertThat(PinCommand.isLock(STALE.getBytes(StandardCharsets.UTF_8))).isTrue();
-        assertThat(PinCommand.isLock("{\"dependency_tree\": {}}".getBytes(StandardCharsets.UTF_8))).isTrue();
+        String v1 = "{\"dependency_tree\":{\"version\":\"0.1.0\",\"dependencies\":[{\"coord\":\"g:a:1\"}]}}";
+        assertThat(PinCommand.isLock(v1.getBytes(StandardCharsets.UTF_8))).isTrue();
+        assertThat(PinCommand.isLock(PINNED.getBytes(StandardCharsets.UTF_8))).isTrue();
+        for (String invalid : List.of(UNSUPPORTED, STALE.replace("\"2\"", "\"4\""),
+                STALE.replace("\"artifacts\"", "\"Artifacts\""), STALE.replace("\"dependencies\"", "\"deps\""),
+                STALE.replace("\"repositories\"", "\"repos\""), STALE.replace("\"artifacts\":{}", "\"artifacts\":null"),
+                "{\"dependency_tree\":{}}", v1.replace("0.1.0", "1"), v1.replace("[{\"coord\":\"g:a:1\"}]", "[]"))) {
+            assertThat(PinCommand.isLock(invalid.getBytes(StandardCharsets.UTF_8))).as(invalid).isFalse();
+        }
+        assertThat(PinCommand.isLock((PINNED + " trailing").getBytes(StandardCharsets.UTF_8))).isFalse();
         assertThat(PinCommand.isLock(new byte[0])).isFalse();
         assertThat(PinCommand.isLock(HALF_WRITTEN.getBytes(StandardCharsets.UTF_8))).isFalse();
         assertThat(PinCommand.isLock("{}".getBytes(StandardCharsets.UTF_8))).isFalse();
@@ -216,13 +312,25 @@ class PinCommandTest {
             public String runWithOutput(Path workingDir, Map<String, String> env, String... args) throws IOException {
                 steps.add("bazel " + String.join(" ", args) + " in " + workingDir + " with " + env
                         + ", lock " + lockState());
-                if (bazelFails) {
-                    // As rules_jvm_external's pin.sh would leave it if its copy stopped part way.
-                    Files.writeString(lock, "{\"vers");
-                    throw new IOException("Bazel command failed with exit code 1\n"
-                            + "Error: coursier could not resolve io.grpc:grpc-api");
+                switch (write) {
+                    case COMPLETE -> Files.writeString(lock, PINNED);
+                    case NOTHING -> { }
+                    case INVALID_FORMAT -> Files.writeString(lock, UNSUPPORTED);
+                    case REJECT_CONTENTS -> throw new IOException("invalid artifact entry");
+                    case PARTIAL_FAILURE -> {
+                        Files.writeString(lock, "{\"vers");
+                        throw new IOException("Bazel command failed with exit code 1\n"
+                                + "Error: coursier could not resolve io.grpc:grpc-api");
+                    }
+                    case DIRECTORY, DIRECTORY_AND_FAIL -> {
+                        Files.delete(lock);
+                        Files.createDirectory(lock);
+                        Files.createFile(lock.resolve("child"));
+                        if (write == PinWrite.DIRECTORY_AND_FAIL) {
+                            throw new IOException("copy failed");
+                        }
+                    }
                 }
-                Files.writeString(lock, PINNED);
                 return "Successfully pinned resolved artifacts for @maven";
             }
         };

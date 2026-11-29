@@ -47,6 +47,22 @@ print(json.dumps({"modules": modules, "setuptools": setuptools}))
 """
 
 
+def read_toolchain_report(line):
+    report = json.loads(line)
+    modules = report["modules"]
+    for name in ("pip", "setuptools", "setuptools.command.bdist_wheel", "wheel"):
+        if not isinstance(modules[name], bool):
+            raise ValueError(f"modules.{name} must be a boolean")
+    details = report["setuptools"]
+    if modules["setuptools"]:
+        if not (isinstance(details, list) and len(details) == 2
+                and all(isinstance(value, str) and value for value in details)):
+            raise ValueError("setuptools must give its version and location")
+    elif details is not None:
+        raise ValueError("setuptools must be null when the module is missing")
+    return modules, details
+
+
 def check_offline_toolchain(cwd):
     """Exits 1 unless this interpreter has what pip needs to build the wheel offline.
 
@@ -54,20 +70,34 @@ def check_offline_toolchain(cwd):
     a bdist_wheel provider (setuptools' own, from 70.1, or the wheel package)
     must already be installed. Prints the setuptools the wheel builds with.
     """
-    try:
-        probe = subprocess.run([sys.executable, "-c", TOOLCHAIN_PROBE], cwd=cwd, capture_output=True,
-                               text=True, stdin=subprocess.DEVNULL, timeout=60)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: {e}",
+    def refuse(reason):
+        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: {reason}. "
+              "Repair the Python toolchain so the check can report its installed modules, then rerun the build.",
               file=sys.stderr)
         sys.exit(1)
-    lines = probe.stdout.splitlines()
-    if probe.returncode != 0 or not lines:
-        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: "
-              f"the check exited {probe.returncode}: {probe.stderr.strip()}", file=sys.stderr)
-        sys.exit(1)
-    report = json.loads(lines[-1])
-    modules = report["modules"]
+
+    try:
+        probe = subprocess.run([sys.executable, "-c", TOOLCHAIN_PROBE], cwd=cwd, capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        output = e.stdout or e.stderr
+        refuse(f"the check timed out after {e.timeout} seconds and "
+               + (f"printed {output!a}" if output else "printed nothing"))
+    except (OSError, subprocess.SubprocessError) as e:
+        refuse(f"could not run the check ({str(e)!a})")
+
+    if probe.returncode != 0:
+        output = b"\n".join(part.rstrip(b"\r\n") for part in (probe.stdout, probe.stderr) if part)
+        refuse(f"the check exited {probe.returncode} and "
+               + (f"printed {output!a}" if output else "printed nothing"))
+    if not probe.stdout:
+        refuse("the check printed nothing on stdout" + (f" (stderr: {probe.stderr!a})" if probe.stderr else ""))
+    lines = probe.stdout.split(b"\n")
+    line = lines[-1] if lines[-1] else lines[-2]
+    try:
+        modules, details = read_toolchain_report(line.decode("utf-8"))
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
+        refuse(f"the check printed {line!a} ({str(e)!a})")
     missing = [name for name, present in (
         ("pip", modules["pip"]),
         ("setuptools", modules["setuptools"]),
@@ -80,7 +110,7 @@ def check_offline_toolchain(cwd):
               "protolake's MODULE.bazel template) on a version whose python-build-standalone build carries "
               "setuptools, as 3.11's does, or move the wheel build off setuptools.", file=sys.stderr)
         sys.exit(1)
-    version, location = report["setuptools"]
+    version, location = (value if value.isprintable() else ascii(value) for value in details)
     print(f"Building the wheel offline with setuptools {version} from {location}")
 
 
