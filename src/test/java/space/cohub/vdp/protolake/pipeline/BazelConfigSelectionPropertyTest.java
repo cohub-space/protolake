@@ -26,6 +26,15 @@ import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.WRITE;
  * a value or empty (the write configuration then passes as the read one, held to the same
  * bucket). A passed configuration comes with the selection line naming it and the file's bucket;
  * a configuration left out comes with none.
+ *
+ * <p>And no output copies a part of a value that is no allowed selection
+ * ({@code BazelConfigSelection.Result}: an unknown value and anything after the {@code @} that
+ * is no bucket name are never copied). The domain: a name no configuration has, alone or with
+ * an {@code @} and more after it; one of today's names followed by an {@code @}; a URL with a
+ * credential as its user info or in its query; an allowed selection with a character nobody
+ * sees before or after its name; and a project-cache name followed by something no bucket name
+ * holds. Each is made of random pieces, over a lake with the engine's file or without it and
+ * each forwarding state, and no warning, option or selection line holds a piece.
  */
 class BazelConfigSelectionPropertyTest {
 
@@ -86,7 +95,9 @@ class BazelConfigSelectionPropertyTest {
     private Path lake(int index, String fileContent) throws IOException {
         Path lake = Files.createDirectories(dir.resolve("lake-" + index));
         Files.writeString(lake.resolve(".bazelrc"), BazelConfigSelectionTest.BAZELRC);
-        Files.writeString(lake.resolve(".bazelrc.cohub-cache"), fileContent);
+        if (fileContent != null) {
+            Files.writeString(lake.resolve(".bazelrc.cohub-cache"), fileContent);
+        }
         return lake;
     }
 
@@ -213,5 +224,92 @@ class BazelConfigSelectionPropertyTest {
             assertThat(BazelConfigSelection.select(name + "@" + bucket, lake, environment).options()).as(why)
                     .isEqualTo(BazelConfigSelectionTest.passed(config, bucket));
         }
+    }
+
+    // A space, a tab, a line end, a no-break space, a byte-order mark and a zero-width space.
+    private static final List<String> UNSEEN = List.of(" ", "\t", "\n", "\r\n", String.valueOf((char) 0xA0),
+            String.valueOf((char) 0xFEFF), String.valueOf((char) 0x200B));
+
+    /** A part of a value that no output may copy: random, and behind a prefix no message of the runner holds. */
+    static String piece(Random random) {
+        StringBuilder piece = new StringBuilder("Zq7");
+        for (int i = 0; i < 12; i++) {
+            piece.append(LOWER.charAt(random.nextInt(LOWER.length())));
+        }
+        return piece.toString();
+    }
+
+    /** A value whose name is no allowed configuration's, or is one of today's with an {@code @} after it. */
+    static String unknownValue(Random random, String a, String b) {
+        List<String> todays = List.of("ci", "remote", "local");
+        List<String> names = List.of("ci", "remote", "local", READ, WRITE);
+        switch (random.nextInt(8)) {
+            case 0:
+                return a;
+            case 1:
+                return a + "@" + b;
+            case 2:
+                return "https://" + a + ":" + b + "@cache.example/bucket";
+            case 3:
+                return "https://cache.example/" + a + "?token=" + b;
+            case 4:
+                return todays.get(random.nextInt(todays.size())) + "@" + a;
+            case 5:
+                // a project-cache name one character short, or one long
+                return (random.nextBoolean() ? READ.substring(0, READ.length() - 1) : WRITE + "x") + "@" + a;
+            case 6:
+                return UNSEEN.get(random.nextInt(UNSEEN.size())) + names.get(random.nextInt(names.size())) + "@" + a;
+            default:
+                return names.get(random.nextInt(names.size())) + UNSEEN.get(random.nextInt(UNSEEN.size())) + "@" + a;
+        }
+    }
+
+    /** What follows a project-cache name's {@code @} and is no bucket name, holding both pieces. */
+    static String notABucketName(Random random, String a, String b) {
+        switch (random.nextInt(6)) {
+            case 0:
+                return a + ":" + b;
+            case 1:
+                return a + "@" + b;
+            case 2:
+                return "https://" + a + ":" + b + "@storage.googleapis.com/b-cache";
+            case 3:
+                return a + "/" + b;
+            case 4:
+                return a + "?token=" + b;
+            default:
+                return a + UNSEEN.get(random.nextInt(UNSEEN.size())) + b;
+        }
+    }
+
+    @Test
+    void noOutputCopiesAPartOfAValueThatIsNoAllowedSelection() throws IOException {
+        long seed = seed();
+        Random random = new Random(seed);
+        int unknown = 0;
+        for (int i = 0; i < CASES; i++) {
+            String a = piece(random);
+            String b = piece(random);
+            boolean projectCacheName = random.nextInt(4) == 0;
+            String value = projectCacheName
+                    ? (random.nextBoolean() ? READ : WRITE) + "@" + notABucketName(random, a, b)
+                    : unknownValue(random, a, b);
+            Path lake = lake(i, random.nextInt(4) == 0 ? null : BazelConfigSelectionTest.rendered(bucketName(random)));
+            Map<String, String> environment = forwardingState(random);
+
+            BazelConfigSelection.Result result = BazelConfigSelection.select(value, lake, environment);
+
+            String why = "seed " + seed + ", case " + i + ": [" + value + "] with " + environment.keySet();
+            assertThat(result.options()).as(why).isEmpty();
+            assertThat(result.line()).as(why).isNull();
+            assertThat(result.warnings()).as(why).isNotEmpty();
+            assertThat(String.join("\n", result.warnings())).as(why).doesNotContain(a).doesNotContain(b);
+            if (!projectCacheName) {
+                unknown++;
+                assertThat(result.warnings()).as(why).singleElement().asString()
+                        .contains("unknown PROTOLAKE_BAZEL_CONFIG value").contains(" Allowed: ");
+            }
+        }
+        assertThat(unknown).as("seed " + seed + ": unknown values drawn").isPositive().isLessThan(CASES);
     }
 }

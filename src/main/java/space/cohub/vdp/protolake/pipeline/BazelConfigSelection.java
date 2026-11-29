@@ -27,7 +27,8 @@ import space.cohub.vdp.protolake.util.bazel.ForwardedRegistryTokens;
  * {@code .bazelrc.cohub-cache}, the file the cohub engine renders into the lake; a CI job names
  * the bucket base-deploy granted on after the name ({@code cohub-cache@<bucket>}). A
  * configuration the lake does not define is left out with a warning and the build goes on, so a
- * job that runs ahead of the lake's own merge, or behind it, still builds.
+ * job that runs ahead of the lake's own merge, or behind it, still builds. Any other value is
+ * ignored with a warning that shows no part of it.
  *
  * <p>The runner reads the lake's rc files the way Bazel does only as far as these rules need:
  * it splits lines on spaces, joins a line ending in a backslash to the next, and drops a
@@ -67,6 +68,15 @@ final class BazelConfigSelection {
     private static final String ALLOWED = "ci, remote, local, cohub-cache, cohub-cache@<bucket>, "
             + "cohub-cache-write@<bucket>";
 
+    // The warning for a value that is none of the allowed ones. The value may be a credential set
+    // in the wrong variable, whole or on either side of an '@', so the warning shows no part of it.
+    private static final String UNKNOWN = "Ignoring unknown " + VARIABLE + " value (not shown, since it may hold a"
+            + " credential).";
+
+    // What the warning adds about a character nobody sees in their own setting.
+    private static final String UNKNOWN_HOLDS_ODD_CHARACTER = " It holds a space, a control character or a"
+            + " character outside ASCII.";
+
     // The characters the engine's name check admits, less the '/' it refuses for this name.
     // "." and ".." are left out: as a path segment of the address they name no bucket.
     private static final Pattern BUCKET_NAME = Pattern.compile("[A-Za-z0-9._-]+");
@@ -79,8 +89,10 @@ final class BazelConfigSelection {
 
     /**
      * The options to pass to Bazel, the warnings to show, and the selection line a build logs when
-     * the options pass a project-cache configuration (null otherwise); none ever holds a token's
-     * value.
+     * the options pass a project-cache configuration (null otherwise). Of the selection's value
+     * they hold an allowed configuration's name and, after a project-cache name, a bucket name;
+     * an unknown value and anything else after the {@code @} are never copied. They hold no
+     * registry token's value, and of the rendered file's address only a bucket name.
      */
     record Result(List<String> options, List<String> warnings, String line) {
 
@@ -107,9 +119,13 @@ final class BazelConfigSelection {
         if (READ.equals(name) || WRITE.equals(name)) {
             return selectProjectCache(name, bucket, lakeRoot, environment);
         }
-        // What follows '@' is a bucket's channel, so the warning does not copy it.
-        String shown = at < 0 ? value : value.substring(0, at) + "@<not shown>";
-        return warn("Ignoring unknown " + VARIABLE + " value '" + shown + "'. Allowed: " + ALLOWED);
+        return warn(UNKNOWN + (holdsOddCharacter(value) ? UNKNOWN_HOLDS_ODD_CHARACTER : "")
+                + " Allowed: " + ALLOWED);
+    }
+
+    /** Whether {@code value} holds a space, a control character or a character outside ASCII. */
+    private static boolean holdsOddCharacter(String value) {
+        return value.chars().anyMatch(c -> c <= ' ' || c >= 0x7F);
     }
 
     private static Result selectCi(Path lakeRoot) {
@@ -249,7 +265,7 @@ final class BazelConfigSelection {
                 : "names no bucket the runner can read: " + address.unread();
     }
 
-    /** The bucket as handed over, or what it is instead when it is no bucket name: never a raw value. */
+    /** The bucket as handed over when it is a bucket name; otherwise what it is instead, never the value. */
     private static String describeBucket(String bucket) {
         if (bucket.isEmpty()) {
             return "<empty>";

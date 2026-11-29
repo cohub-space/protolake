@@ -112,26 +112,50 @@ class BazelConfigSelectionTest {
         assertThat(select("cohub-cache@B-CACHE", lake).options()).isEmpty();
     }
 
-    // --- (3) an unknown name is still ignored with its warning; today's names pass as today ---
+    // --- (3) an unknown value is still ignored, with a warning that shows no part of it; today's names pass ---
+
+    private static final String UNKNOWN = "Ignoring unknown PROTOLAKE_BAZEL_CONFIG value (not shown, since it may hold"
+            + " a credential).";
+    private static final String ODD_CHARACTER = " It holds a space, a control character or a character outside ASCII.";
+    private static final String ALLOWED = " Allowed: ci, remote, local, cohub-cache, cohub-cache@<bucket>,"
+            + " cohub-cache-write@<bucket>";
 
     @Test
-    void anUnknownName_isIgnoredWithItsWarning() throws IOException {
+    void anUnknownValue_isIgnoredWithAWarningThatShowsNoPartOfIt_whereverACredentialSitsInIt() throws IOException {
         Path lake = lake("b-cache");
-        for (String value : List.of("nightly", "ci@b-cache", " cohub-cache@b-cache", "﻿cohub-cache@b-cache")) {
-            BazelConfigSelection.Result result = select(value, lake);
-            assertThat(result.options()).as(value).isEmpty();
-            assertThat(result.warnings()).as(value).singleElement().asString()
-                    .startsWith("Ignoring unknown PROTOLAKE_BAZEL_CONFIG value '");
+        // A misspelt name, a name that takes no bucket, and a credential set in the wrong variable:
+        // with no '@', before one, after one, and on both sides.
+        for (String value : List.of("nightly", "ci@b-cache", "remote@b-cache", "cohub-cache-writ@b-cache", MARKER,
+                "https://cache.example/bucket?token=" + MARKER, "https://reader:" + MARKER + "@cache.example/bucket",
+                MARKER + "@b-cache", "cohub-cach@" + MARKER, "ci@" + MARKER, MARKER + "@" + MARKER)) {
+            assertThat(select(value, lake)).as(value)
+                    .isEqualTo(new BazelConfigSelection.Result(List.of(), List.of(UNKNOWN + ALLOWED)));
         }
-        assertThat(select("nightly", lake).warnings().get(0)).contains("'nightly'")
-                .contains("Allowed: ci, remote, local, cohub-cache, cohub-cache@<bucket>, cohub-cache-write@<bucket>");
+        // An allowed selection with a character nobody sees in their own setting is unknown too,
+        // and that much is said about it: the value is still not shown.
+        for (String value : List.of(" cohub-cache@b-cache", "\uFEFFcohub-cache@b-cache", "cohub-cache @b-cache",
+                "ci\n", "\tremote", "c\u0456", " " + MARKER, MARKER + "\u00A0@" + MARKER)) {
+            assertThat(select(value, lake)).as(value)
+                    .isEqualTo(new BazelConfigSelection.Result(List.of(), List.of(UNKNOWN + ODD_CHARACTER + ALLOWED)));
+        }
     }
 
     @Test
-    void anUnknownNamesWarning_showsNothingAfterTheAt() throws IOException {
-        BazelConfigSelection.Result result = select("cohub-cach@" + MARKER, lake("b-cache"));
-        assertThat(result.warnings()).singleElement().asString()
-                .contains("'cohub-cach@<not shown>'").doesNotContain(MARKER);
+    void theUnknownValueWarning_namesTheVariable_andEachSelectionItAllowsIsPassed() throws IOException {
+        Path lake = lake("b-cache");
+        Files.writeString(lake.resolve(".bazelrc.remote-cache"), "build:ci --remote_cache=https://cache.example.com\n");
+        String warning = select("nightly", lake).warnings().get(0);
+        assertThat(warning).startsWith("Ignoring unknown PROTOLAKE_BAZEL_CONFIG value").contains(" Allowed: ");
+
+        // The remedy: each selection the warning lists, with the lake's bucket for <bucket>, is
+        // passed over a lake that defines them all.
+        String[] allowed = warning.substring(warning.indexOf(" Allowed: ") + " Allowed: ".length()).split(", ");
+        assertThat(allowed).hasSize(6);
+        for (String form : allowed) {
+            BazelConfigSelection.Result result = select(form.replace("<bucket>", "b-cache"), lake);
+            assertThat(result.options()).as(form).isNotEmpty();
+            assertThat(result.warnings()).as(form).isEmpty();
+        }
     }
 
     @Test

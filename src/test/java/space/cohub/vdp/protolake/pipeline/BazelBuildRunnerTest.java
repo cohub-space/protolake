@@ -382,6 +382,42 @@ class BazelBuildRunnerTest {
         assertThat(selectionLines(publishAll(runner(bazel, Map.of()), bazel, definedLake()))).isEmpty();
     }
 
+    // Not a bucket name, so a selection that holds it after a project-cache name may not show it either.
+    private static final String SELECTION_MARKER = "MARKER:5c0e77a4/selection";
+
+    @Test
+    void aValueThatIsNoAllowedSelection_reachesNoLogLineAndNoArgument_whereverACredentialSitsInIt()
+            throws IOException {
+        // selection -> the warning its builds log: an unknown value with the marker alone, before
+        // an '@', after one and behind a space; then a project-cache name with no bucket name after it.
+        Map<String, String> selections = new java.util.LinkedHashMap<>();
+        String unknown = "Ignoring unknown PROTOLAKE_BAZEL_CONFIG value";
+        selections.put(SELECTION_MARKER, unknown);
+        selections.put("https://reader:" + SELECTION_MARKER + "@cache.example/bucket", unknown);
+        selections.put("cohub-cach@" + SELECTION_MARKER, unknown);
+        selections.put(" cohub-cache@" + SELECTION_MARKER, unknown);
+        selections.put("cohub-cache@" + SELECTION_MARKER, "building without the project's Bazel cache");
+        selections.put("cohub-cache-write@https://reader:" + SELECTION_MARKER + "@storage.googleapis.com/b-cache",
+                "building without the project's Bazel cache");
+        for (Map.Entry<String, String> selection : selections.entrySet()) {
+            for (Map<String, String> tokens : List.of(Map.<String, String>of(), Map.of("REGISTRY_TOKEN", MARKER))) {
+                String why = selection.getKey() + " with " + tokens.keySet();
+                RecordingBazel bazel = new RecordingBazel();
+                List<String> lines = publishAll(runner(bazel, environment(selection.getKey(), tokens)), bazel,
+                        definedLake());
+
+                assertThat(lines).as(why).anyMatch(line -> line.startsWith("WARN")
+                        && line.contains(selection.getValue()));
+                assertThat(lines).as(why).noneMatch(line -> line.contains(SELECTION_MARKER));
+                assertThat(selectionLines(lines)).as(why).isEmpty();
+                assertThat(bazel.commands).as(why).isNotEmpty().allSatisfy(command -> {
+                    assertThat(selected(command)).as(why).isEmpty();
+                    assertThat(String.join(" ", command)).as(why).doesNotContain(SELECTION_MARKER);
+                });
+            }
+        }
+    }
+
     @Test
     void eachChangedNameState_logsTheOmissionWarning_andNoSelectionLine_andTheMatchingFileLogsTheLine()
             throws IOException {
