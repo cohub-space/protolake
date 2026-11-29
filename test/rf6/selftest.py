@@ -9,7 +9,7 @@ network beyond one loopback socket.
       found on its PATH is checked like ProtoLake's own invocations, ProtoLake's report is
       counted against its own invocations only, an uploading control needs a stored upload,
       and a request tagged for an invocation the shim did not record fails the pass; then
-      the run's last read of the recorder, which fails a row no pass's read returned
+      the run's last read of the recorder, which fails a tagged row no pass's read returned
   python3 -I -B test/rf6/selftest.py shim
       bazel-shim.sh itself, under the two names container.py installs it as, in front of a
       stub for the real bazel: what it records of an invocation ProtoLake starts and of one a

@@ -20,10 +20,10 @@ reads, and no upload attempt at all; with neither, a read and an upload the reco
 and answered in the control, and no attempt from the read profile as rendered. Per pass:
 ProtoLake's report, once for each invocation it started itself that can build, naming only
 the forwarded variables; the selection line. A request the recorder counted outside those
-checks fails the run: one tagged for an invocation the shim did not record, one no pass's
-read returned, one with no tag. Every captured file (arguments, build events,
-logs, the recorder's counts) is searched for the token values, which are random per run
-and never written down.
+checks fails the run: one tagged for an invocation the shim did not record, a tagged one no
+pass's read returned, one with no tag in a pass's read. Every captured file (arguments,
+build events, logs, the recorder's counts) is searched for the token values, which are
+random per run and never written down.
 
 Needs on the machine: Docker (with network access for the image's Bazel module, toolchain,
 npm and git fetches; the warm-up pass fills a repository cache the later passes reuse),
@@ -631,8 +631,8 @@ def main():
         if unattributed_total:
             record["failures"].append("coverage: %d cache request(s) carried no invocation header (or failed TLS)"
                                       % unattributed_total)
-        # Each pass was checked on the rows the recorder returned for its id. Whatever else the
-        # recorder holds at the end was read by no pass, so no check above saw it.
+        # Each pass was checked on the rows the recorder returned for its id. A tagged row the
+        # recorder holds at the end that no pass's read returned was seen by no check above.
         final = run.counts("")
         (out / "work" / "recorder-counts-final.json").write_text(json.dumps(final, indent=1, sort_keys=True))
         stray = unread(final, read)
