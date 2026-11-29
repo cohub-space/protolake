@@ -43,6 +43,10 @@ public class PublishCommand implements Runnable {
             description = "Skip buf lint/breaking checks before build")
     boolean skipValidation;
 
+    @CommandLine.Option(names = "--allow-partial-build",
+            description = "Accept skipped packages and non-zero Bazel exits that report partial success")
+    boolean allowPartialBuild;
+
     @CommandLine.Option(names = "--js-target",
             description = "Target JS/TS project for workspace install (repeatable). Implies "
                     + "NPM_PUBLISH_MODE=workspace.")
@@ -79,7 +83,7 @@ public class PublishCommand implements Runnable {
                 ConsoleLine.print(System.out, "[protolake] Publishing lake: %s",
                         LakeUtil.extractLakeId(lake.getName()));
                 buildOrchestrator.buildTargetSync(lake, target, skipValidation, installLocalConfig,
-                        null, listener, metadata);
+                        null, listener, metadata, allowPartialBuild);
             } else {
                 List<Bundle> allBundles = lakeResolver.findBundles(resolvedPath, lake);
                 for (String spec : bundleNames) {
@@ -87,7 +91,7 @@ public class PublishCommand implements Runnable {
                     String target = BundleUtil.getWorkspaceRelativePath(lake, bundle);
                     ConsoleLine.print(System.out, "[protolake] Publishing bundle: %s", spec);
                     metadata = buildOrchestrator.buildTargetSync(lake, target, skipValidation,
-                            installLocalConfig, null, listener, metadata);
+                            installLocalConfig, null, listener, metadata, allowPartialBuild);
                 }
             }
         } catch (BuildOrchestrator.BuildException e) {

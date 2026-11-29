@@ -55,6 +55,7 @@ with the right mounts and env. Common commands:
 | `protolakew build` | Run gazelle → buf validation → bazel build → API specs. No publish. |
 | `protolakew build --install-local` | Build + publish to local registries. |
 | `protolakew publish [--bundle PATH]` | Build + publish for one bundle (path-form, e.g. `cohub/vdp`) or the whole lake. Used by tag-driven CI. |
+| `protolakew build --allow-partial-build` / `protolakew publish --allow-partial-build` | Continue past skipped packages and non-zero Bazel build exits that report partial success. |
 | `protolakew validate` | Run buf lint / breaking checks without a build. CI gate. |
 | `protolakew create-bundle --name X` | Scaffold a new bundle under the lake. |
 | `protolakew dep show <bundle>` | Print the dependency snippet (Maven/Gradle/npm) for consumers. |
