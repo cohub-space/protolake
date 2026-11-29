@@ -8,9 +8,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.opentest4j.TestAbortedException;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,6 +25,8 @@ import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -67,7 +72,7 @@ class WheelBuilderOfflineTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        assumeTrue(pythonAvailable(), "python3 not available on PATH");
+        assumeWithReason(pythonAvailable(), "python3 not available on PATH");
         python = python3();
         Path bundler = Files.createDirectories(tmp.resolve("tools/bundler"));
         for (String name : List.of("wheel_builder_generated.py", "api_spec_files_generated.py")) {
@@ -167,17 +172,110 @@ class WheelBuilderOfflineTest {
 
         assertThat(result.exit).as(result.toString()).isEqualTo(1);
         assertThat(pipLog).as("pip must not run").doesNotExist();
-        assertThat(Stream.of(result.stderr.split("\n")).filter(line -> line.startsWith("Error:")).toList())
-                .as(result.toString())
-                .containsExactly("Error: cannot check " + python + " for pip, setuptools and " + PROVIDER
-                        + ": the check exited 1: Traceback (most recent call last):");
-        assertThat(result.stderr).contains("RuntimeError: broken setuptools stub");
+        assertThat(result.stderr.lines().toList()).singleElement().asString()
+                .startsWith("Error: cannot check " + python + " for pip, setuptools and " + PROVIDER
+                        + ": the check exited 1 and printed b")
+                .contains("Traceback (most recent call last):", "RuntimeError: broken setuptools stub");
+    }
+
+    private static final String REPORT = """
+            {"modules":{"pip":true,"setuptools":true,"setuptools.command.bdist_wheel":true,"wheel":false},"setuptools":["1","/st"]}
+            """.strip();
+
+    static Stream<Arguments> unreadReports() {
+        return Stream.of(
+                Arguments.of("ok", "noise\nnot JSON\n", "the check printed b'not JSON'"),
+                Arguments.of("ok", "", "the check printed nothing on stdout"),
+                Arguments.of("ok", "{}", "'modules'"),
+                Arguments.of("ok", "null", "the check printed b'null'"),
+                Arguments.of("ok", "[".repeat(1500) + "]".repeat(1500), "recursion"),
+                Arguments.of("ok", REPORT.replace(",\"setuptools\":[\"1\",\"/st\"]", ""), "setuptools"),
+                Arguments.of("ok", REPORT.replace("\"pip\":true,", ""), "pip"),
+                Arguments.of("ok", REPORT.replace("\"wheel\":false", "\"wheel\":0"), "modules.wheel must be a boolean"),
+                Arguments.of("ok", REPORT.replace("[\"1\",\"/st\"]", "null"), "setuptools must give"),
+                Arguments.of("ok", REPORT.replace("[\"1\",\"/st\"]", "\"xy\""), "setuptools must give"),
+                Arguments.of("ok", REPORT.replace("[\"1\",\"/st\"]", "[\"1\"]"), "setuptools must give"),
+                Arguments.of("ok", REPORT.replace("[\"1\",\"/st\"]", "[\"1\",\"\"]"), "setuptools must give"),
+                Arguments.of("ok", REPORT.replace("[\"1\",\"/st\"]", "[\"1\",false]"), "setuptools must give"),
+                Arguments.of("ok", REPORT.replace("\"setuptools\":true", "\"setuptools\":false"),
+                        "setuptools must be null"),
+                Arguments.of("launch", "", "could not run the check"),
+                Arguments.of("utf8", "", "codec can't decode byte"),
+                Arguments.of("timeout", "", "timed out after 60 seconds and printed nothing"),
+                Arguments.of("nonzero", REPORT, "the check exited 7 and printed"),
+                Arguments.of("nonzero", "probe stopped", "the check exited 7 and printed b'probe stopped'"));
+    }
+
+    @ParameterizedTest(name = "probe {index}: {2}")
+    @MethodSource("unreadReports")
+    void unreadProbeRefusesBeforePip(String mode, String stdout, String reason) throws Exception {
+        Path stubs = Files.createDirectories(tmp.resolve("stubs"));
+        write(stubs.resolve("pip/__init__.py"), "");
+        write(stubs.resolve("pip/__main__.py"), PIP_MAIN);
+        write(stubs.resolve("sitecustomize.py"), """
+                import os, subprocess, sys
+                run = subprocess.run
+                def answer(args, **kwargs):
+                    if args[:2] == [sys.executable, "-c"]:
+                        mode = os.environ["PROBE_MODE"]
+                        if mode == "launch":
+                            raise OSError("probe unavailable")
+                        if mode == "utf8":
+                            return subprocess.CompletedProcess(args, 0, bytes([255]), b"")
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                        return subprocess.CompletedProcess(args, 7 if mode == "nonzero" else 0,
+                                                           os.environ["PROBE_STDOUT"].encode(), b"")
+                    return run(args, **kwargs)
+                subprocess.run = answer
+                """);
+        Path pipLog = tmp.resolve("pip-argv.jsonl");
+        Result result = runBuilder(Map.of("PYTHONPATH", stubs.toString(), "PROBE_MODE", mode, "PROBE_STDOUT", stdout,
+                        "PROTOLAKE_TEST_PIP_LOG", pipLog.toString()),
+                "--output", tmp.resolve("out/demo.whl").toString(), "--package-name", "demo-proto",
+                "--bundle-yaml", bundleYaml.toString());
+
+        assertThat(result.exit).as(result.toString()).isEqualTo(1);
+        assertThat(pipLog).doesNotExist();
+        assertThat(result.stderr.lines().toList()).singleElement().asString()
+                .startsWith("Error: cannot check " + python + " for pip, setuptools and " + PROVIDER + ": ")
+                .contains(reason, "rerun the build.").doesNotContain("import importlib.util");
+        if (!stdout.isEmpty()) {
+            assertThat(result.stderr).contains(stdout.stripTrailing().lines().reduce((a, b) -> b).orElseThrow());
+        }
     }
 
     @Test
-    void realWheel_buildsOffline_whenTheInterpreterCarriesPipAndSetuptoolsBdistWheel() throws Exception {
-        assumeTrue(hasModules("pip", "setuptools.command.bdist_wheel"),
-                "python3 lacks pip or setuptools 70.1 or later");
+    void realBuildGuardAcceptsTheWheelPackageAsProvider() throws Exception {
+        Path stubs = Files.createDirectories(tmp.resolve("stubs"));
+        write(stubs.resolve("pip/__init__.py"), "");
+        write(stubs.resolve("setuptools/__init__.py"), "__version__ = '58.0.4'\n");
+        write(stubs.resolve("setuptools/command/__init__.py"), "");
+        write(stubs.resolve("wheel/__init__.py"), "");
+
+        assertDoesNotThrow(() -> requireRealToolchain(Map.of("PYTHONPATH", stubs.toString())));
+    }
+
+    @Test
+    void realBuildSkipPrintsTheMissingModule() throws Exception {
+        Path stubs = Files.createDirectories(tmp.resolve("stubs"));
+        write(stubs.resolve("sitecustomize.py"), SITECUSTOMIZE);
+        PrintStream original = System.out;
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        try (PrintStream capture = new PrintStream(console, true, StandardCharsets.UTF_8)) {
+            System.setOut(capture);
+            assertThrows(TestAbortedException.class, () -> requireRealToolchain(Map.of(
+                    "PYTHONPATH", stubs.toString(), "PROTOLAKE_TEST_HIDE_MODULES", "pip")));
+        } finally {
+            System.setOut(original);
+        }
+        assertThat(console.toString(StandardCharsets.UTF_8)).contains(
+                "Skipping wheel builder test: Error: cannot build the wheel offline: " + python, "is missing pip");
+    }
+
+    @Test
+    void realWheel_buildsOffline_whenTheInterpreterCanBuildOffline() throws Exception {
+        requireRealToolchain(Map.of());
         Path src = Files.createDirectories(tmp.resolve("src/demo/v1"));
         Files.writeString(src.resolve("demo_pb2.py"), "DESCRIPTOR = None\n");
         Path output = tmp.resolve("out/demo_proto-1.2.3-py3-none-any.whl");
@@ -204,8 +302,14 @@ class WheelBuilderOfflineTest {
     }
 
     private Result runBuilder(Map<String, String> env, String... args) throws Exception {
-        List<String> command = new ArrayList<>(List.of(python, builder.toString()));
+        List<String> command = new ArrayList<>(List.of(builder.toString()));
         command.addAll(List.of(args));
+        return runPython(env, command);
+    }
+
+    private Result runPython(Map<String, String> env, List<String> args) throws Exception {
+        List<String> command = new ArrayList<>(List.of(python));
+        command.addAll(args);
         Path stdout = Files.createTempFile(tmp, "builder", ".out");
         Path stderr = Files.createTempFile(tmp, "builder", ".err");
         ProcessBuilder pb = new ProcessBuilder(command).directory(tmp.toFile())
@@ -223,13 +327,23 @@ class WheelBuilderOfflineTest {
         return new Result(process.exitValue(), Files.readString(stdout), Files.readString(stderr));
     }
 
-    private boolean hasModules(String... modules) throws Exception {
-        List<String> command = new ArrayList<>(List.of(python, "-c",
-                "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in sys.argv[1:]) else 1)"));
-        command.addAll(List.of(modules));
-        Process process = new ProcessBuilder(command).redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-        return process.waitFor(30, TimeUnit.SECONDS) && process.exitValue() == 0;
+    private void requireRealToolchain(Map<String, String> env) throws Exception {
+        Result check = runPython(env, List.of("-c", """
+                import sys
+                sys.path.insert(0, sys.argv[1])
+                from wheel_builder_generated import check_offline_toolchain
+                check_offline_toolchain(".")
+                """, builder.getParent().toString()));
+        assumeWithReason(!(check.exit == 1 && check.stderr.startsWith("Error: cannot build the wheel offline: ")),
+                check.stderr.strip());
+        assertThat(check.exit).as(check.toString()).isZero();
+    }
+
+    private static void assumeWithReason(boolean available, String reason) {
+        if (!available) {
+            System.out.println("Skipping wheel builder test: " + reason);
+            assumeTrue(false, reason);
+        }
     }
 
     private static void write(Path path, String content) throws IOException {

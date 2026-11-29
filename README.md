@@ -66,8 +66,8 @@ Add `--pull always` for CI to ensure the latest image; `--js-target
 **The Maven lock.** Run `./protolakew pin` from the lake root and commit
 the `maven_install.json` it writes. While the file exists, the lake's
 `MODULE.bazel` names it as rules_jvm_external's lock, and builds check
-each Maven artifact they download against the sha256 it records; without
-it, the artifacts resolve without hashes and each build logs a warning.
+each download from the lake's `@maven` repository against its recorded SHA-256.
+Without the lock, those artifacts resolve without hashes and each build logs a warning.
 When the lake's Maven inputs change (a `lake.yaml` version, or a protolake
 image that moves them), the build fails and names `./protolakew pin`: run
 it again and commit the new file.

@@ -2,6 +2,7 @@ package space.cohub.vdp.protolake.initializer;
 
 import io.quarkus.qute.Engine;
 import io.quarkus.qute.TemplateInstance;
+import org.jboss.logmanager.formatters.PatternFormatter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -11,9 +12,14 @@ import protolake.v1.ModuleBazelConfig;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import java.util.logging.StreamHandler;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -58,6 +64,41 @@ class WorkspaceInitializerMavenLockTest {
         assertThat(locked.replace(LOCK_LINES, "")).isEqualTo(unlocked);
         assertThat(unlocked).contains("# The wheel step builds with this toolchain's own setuptools"
                 + " (pip --no-build-isolation --no-index).\npython.toolchain(\n");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file"})
+    void renderWarnsOnceExactlyWhenThereIsNoRegularLock(String state) throws Exception {
+        Path root = Files.createDirectories(tmp.resolve("demo"));
+        Path lock = root.resolve(WorkspaceInitializer.MAVEN_LOCK_FILE);
+        switch (state) {
+            case "directory" -> Files.createDirectory(lock);
+            case "dangling link" -> Files.createSymbolicLink(lock, root.resolve("missing"));
+            case "regular file" -> Files.createFile(lock);
+        }
+        Lake lake = Lake.newBuilder().setName(LakeUtil.toResourceName("demo")).build();
+        Logger logger = Logger.getLogger(WorkspaceInitializer.class.getName());
+        ByteArrayOutputStream warnings = new ByteArrayOutputStream();
+        StreamHandler handler = new StreamHandler(warnings, new PatternFormatter("%s%n"));
+        handler.setFilter(record -> record.getLevel().intValue() == Level.WARNING.intValue());
+        logger.addHandler(handler);
+        try {
+            initializer().createModuleBazel(lake);
+        } finally {
+            logger.removeHandler(handler);
+            handler.close();
+        }
+
+        String block = mavenInstall(Files.readString(root.resolve("MODULE.bazel")));
+        if (state.equals("regular file")) {
+            assertThat(block).contains(LOCK_LINES);
+            assertThat(warnings.size()).isZero();
+        } else {
+            assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", ""));
+            assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
+                    "Lake demo: its Maven artifacts resolve without hashes, as the lake root has no maven_install.json."
+                            + " Run ./protolakew pin and commit maven_install.json.");
+        }
     }
 
     /** maven.install as the template rendered it before the lock, with {@code extra} before its close. */

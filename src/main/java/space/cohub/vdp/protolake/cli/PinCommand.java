@@ -13,7 +13,10 @@ import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.bazel.BazelCommand;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Map;
@@ -57,66 +60,99 @@ public class PinCommand implements Runnable {
         Lake lake;
         Path lock;
         byte[] before;
+        String entry = lakePath == null ? basePath : lakePath;
         try {
-            lake = lakeResolver.resolveLake(resolveLakePath());
+            Path directory = resolveLakePath();
+            entry = directory.resolve("lake.yaml").toString();
+            lake = lakeResolver.resolveLake(directory);
             lock = LakeUtil.getLocalPath(lake, basePath).resolve(LOCK);
-            before = Files.exists(lock) ? Files.readAllBytes(lock) : null;
+            entry = lock.toString();
+            try {
+                before = Files.readAllBytes(lock);
+            } catch (NoSuchFileException e) {
+                before = null;
+            }
         } catch (Exception e) {
-            System.err.println("[protolake] Pin failed: " + e.getMessage());
+            System.err.println("[protolake] Pin failed at " + failure(entry, e));
             System.err.println("[protolake] Nothing was changed.");
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
         Path root = lock.getParent();
+        boolean keptLock = before != null && isLock(before);
+        String step = "Pin failed";
 
         try {
             // With a lock_file, rules_jvm_external writes the pin to that path and reads an
             // empty file as an empty lock; without one, it pins to a file named after its
             // canonical repository name. So MODULE.bazel always names the lock for the pin,
             // and a lake with none, or with one that is not a lock, starts from an empty file.
-            if (before == null || !isLock(before)) {
+            if (!keptLock) {
                 System.out.println(before == null
                         ? "[protolake] The lake has no " + LOCK + " yet, so the pin starts from an empty one."
-                        : "[protolake] " + LOCK + " is not a lock rules_jvm_external can read, so the pin"
+                        : "[protolake] " + LOCK + " has no recognized Maven lock format, so the pin"
                                 + " starts from an empty one.");
                 Files.write(lock, new byte[0]);
             }
             workspaceInitializer.initializeWorkspace(lake);
             bazelCommand.runWithOutput(root, Map.of("REPIN", "1"), "run", "@maven//:pin");
+            step = "Could not verify the result of bazel run @maven//:pin";
+            requirePinnedLock(lock);
         } catch (Exception e) {
-            System.err.println("[protolake] Pin failed: " + e.getMessage());
+            System.err.println("[protolake] " + step + " at " + failure(lock.toString(), e));
             System.err.println("[protolake] " + restore(lock, before)
                     + " MODULE.bazel is rendered again by the next build."
                     + " Run ./protolakew pin again once the cause above is fixed.");
+            if (keptLock) {
+                System.err.println("[protolake] If rules_jvm_external rejected the contents of " + lock
+                        + ", delete that file and run ./protolakew pin to regenerate it.");
+            }
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
 
         try {
             workspaceInitializer.initializeWorkspace(lake);
         } catch (Exception e) {
-            System.err.println("[protolake] The pin wrote " + LOCK + ", but rendering the workspace again failed: "
-                    + e.getMessage());
+            System.err.println("[protolake] The pin wrote " + LOCK + ", but rendering the workspace again failed at "
+                    + failure(root.toString(), e));
             System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + LOCK + ".");
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
         System.out.println("[protolake] Pinned the lake's Maven artifacts in " + LOCK
                 + ", resolved from Maven Central (https://repo1.maven.org/maven2).");
-        System.out.println("[protolake] Commit " + LOCK + ": builds then check each Maven artifact they download"
-                + " against the sha256 it records.");
+        System.out.println("[protolake] Commit " + LOCK + ". Builds then check each download from the lake's"
+                + " @maven repository against its recorded SHA-256.");
     }
 
-    /**
-     * Whether these bytes look like a rules_jvm_external lock: a JSON object with
-     * a lock format's marker ({@code version}, or v1's {@code dependency_tree}).
-     * rules_jvm_external reads MODULE.bazel's lock when it loads, so anything else,
-     * such as a half-written file, would stop it before the pin could run.
-     */
+    // rules_jvm_external 6.10 selects the importer by version before it reads the artifact entries.
     static boolean isLock(byte[] content) {
         try {
-            JsonNode node = JSON.readTree(content);
-            return node != null && node.isObject() && (node.has("version") || node.has("dependency_tree"));
+            JsonNode node = JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString());
+            if (node == null || !node.isObject()) {
+                return false;
+            }
+            String version = node.path("version").textValue();
+            if (("2".equals(version) || "3".equals(version)) && node.has("artifacts")
+                    && node.has("dependencies") && node.has("repositories")) {
+                return node.get("artifacts").isObject() && node.get("dependencies").isObject()
+                        && node.get("repositories").isObject();
+            }
+            JsonNode tree = node.path("dependency_tree");
+            JsonNode dependencies = tree.path("dependencies");
+            return "0.1.0".equals(tree.path("version").textValue())
+                    && dependencies.isArray() && !dependencies.isEmpty();
         } catch (IOException e) {
             return false;
         }
+    }
+
+    static void requirePinnedLock(Path lock) throws IOException {
+        if (!isLock(Files.readAllBytes(lock))) {
+            throw new IOException("expected a rules_jvm_external lock in v1, v2 or v3 format");
+        }
+    }
+
+    static String failure(String path, Exception cause) {
+        return path + ": " + cause;
     }
 
     /** Puts the lock back as it was before the pin (none, or its bytes) and says what it did. */
@@ -133,7 +169,7 @@ public class PinCommand implements Runnable {
             Files.write(lock, before);
             return "Put " + LOCK + " back as it was before the pin.";
         } catch (IOException e) {
-            return "Could not put " + LOCK + " back as it was before the pin (" + e.getMessage() + ").";
+            return "Could not put " + LOCK + " back as it was before the pin at " + failure(lock.toString(), e) + ".";
         }
     }
 
