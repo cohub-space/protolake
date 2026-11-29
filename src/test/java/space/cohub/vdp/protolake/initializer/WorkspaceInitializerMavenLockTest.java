@@ -1,0 +1,107 @@
+package space.cohub.vdp.protolake.initializer;
+
+import io.quarkus.qute.Engine;
+import io.quarkus.qute.TemplateInstance;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import protolake.v1.Lake;
+import protolake.v1.LakeConfig;
+import protolake.v1.ModuleBazelConfig;
+import space.cohub.vdp.protolake.util.LakeUtil;
+import space.cohub.vdp.protolake.util.template.TemplateEngine;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * MODULE.bazel's maven.install names the lake's rules_jvm_external lock exactly
+ * when the lake root holds {@code maven_install.json}, and otherwise renders as
+ * it did before the lock existed. Renders MODULE.bazel without a Quarkus boot,
+ * through a plain Qute engine: the strict rendering and standalone-line removal
+ * it defaults to are also Quarkus's defaults, which protolake leaves unset.
+ */
+class WorkspaceInitializerMavenLockTest {
+
+    private static final String LOCK_LINES = "    lock_file = \"//:maven_install.json\",\n"
+            + "    fail_if_repin_required = True,\n"
+            + "    repin_instructions = \" ./protolakew pin\\nfrom the lake root, then commit the maven_install.json"
+            + " it writes.\\n\",\n";
+
+    @TempDir
+    Path tmp;
+
+    @ParameterizedTest(name = "module_bazel versions set: {0}")
+    @ValueSource(booleans = {false, true})
+    void mavenInstallCarriesTheLockLinesExactlyWhenTheLockExists(boolean customVersions) throws Exception {
+        LakeConfig config = customVersions
+                ? LakeConfig.newBuilder().setModuleBazel(ModuleBazelConfig.newBuilder()
+                        .setProtobufVersion("28.3").setGrpcVersion("1.65.0").setRulesProtoGrpcVersion("5.1.0")).build()
+                : LakeConfig.getDefaultInstance();
+        Lake lake = Lake.newBuilder().setName(LakeUtil.toResourceName("demo")).setConfig(config).build();
+        Path lakeRoot = Files.createDirectories(tmp.resolve("demo"));
+        WorkspaceInitializer initializer = initializer();
+        String grpcJava = customVersions ? "1.65.0" : "1.78.0";
+
+        initializer.createModuleBazel(lake);
+        String unlocked = Files.readString(lakeRoot.resolve("MODULE.bazel"));
+        Files.writeString(lakeRoot.resolve(WorkspaceInitializer.MAVEN_LOCK_FILE), "{\"version\": \"3\"}\n");
+        initializer.createModuleBazel(lake);
+        String locked = Files.readString(lakeRoot.resolve("MODULE.bazel"));
+
+        assertThat(mavenInstall(unlocked)).isEqualTo(baseMavenInstall("4.33.5", grpcJava, ""));
+        assertThat(mavenInstall(locked)).isEqualTo(baseMavenInstall("4.33.5", grpcJava, LOCK_LINES));
+        // Byte for byte, the lock lines are the only difference.
+        assertThat(locked.replace(LOCK_LINES, "")).isEqualTo(unlocked);
+        assertThat(unlocked).contains("# The wheel step builds with this toolchain's own setuptools"
+                + " (pip --no-build-isolation --no-index).\npython.toolchain(\n");
+    }
+
+    /** maven.install as the template rendered it before the lock, with {@code extra} before its close. */
+    private static String baseMavenInstall(String protobufJava, String grpcJava, String extra) {
+        return "maven.install(\n"
+                + "    artifacts = [\n"
+                + "        \"com.google.protobuf:protobuf-java:" + protobufJava + "\",\n"
+                + "        \"io.grpc:grpc-api:" + grpcJava + "\",\n"
+                + "        \"io.grpc:grpc-stub:" + grpcJava + "\",\n"
+                + "        \"io.grpc:grpc-protobuf:" + grpcJava + "\",\n"
+                + "        \"io.grpc:grpc-netty-shaded:" + grpcJava + "\",\n"
+                + "        \"io.smallrye:jandex:3.1.8\",\n"
+                + "    ],\n"
+                + "    repositories = [\n"
+                + "        \"https://repo1.maven.org/maven2\",\n"
+                + "    ],\n"
+                + extra
+                + ")\n";
+    }
+
+    private static String mavenInstall(String moduleBazel) {
+        int start = moduleBazel.indexOf("maven.install(\n");
+        assertThat(start).as("maven.install( in:\n%s", moduleBazel).isNotNegative();
+        int end = moduleBazel.indexOf("\n)\n", start);
+        return moduleBazel.substring(start, end + 3);
+    }
+
+    private WorkspaceInitializer initializer() {
+        WorkspaceInitializer initializer = new WorkspaceInitializer();
+        initializer.templateEngine = new PlainQuteTemplateEngine();
+        initializer.cohubApiModule = new CohubApiModule("/opt/protolake/bazel/cohub_api");
+        initializer.basePath = tmp.toString();
+        return initializer;
+    }
+
+    /** The template engine with a plain Qute engine in place of the one Quarkus injects. */
+    private static final class PlainQuteTemplateEngine extends TemplateEngine {
+        private final Engine engine = Engine.builder().addDefaults().build();
+
+        @Override
+        public String renderString(String template, Map<String, Object> context) {
+            TemplateInstance instance = engine.parse(template).instance();
+            context.forEach(instance::data);
+            return instance.render();
+        }
+    }
+}

@@ -5,7 +5,9 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -22,6 +24,64 @@ from api_spec_files_generated import api_spec_files  # noqa: E402
 # Where the wheel carries the bundle's API specs: its .dist-info directory,
 # which importlib.metadata reads without the specs being an importable module.
 API_SPECS_DIR = "api-specs"
+
+BDIST_WHEEL_PROVIDER = "a bdist_wheel provider (setuptools.command.bdist_wheel or wheel)"
+
+# Runs as pip does (sys.executable, the same environment and working
+# directory), so it finds the modules pip's build will import.
+TOOLCHAIN_PROBE = """
+import importlib.util, json, os
+
+def found(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ImportError:  # its parent package is missing
+        return False
+
+modules = {name: found(name) for name in ("pip", "setuptools", "setuptools.command.bdist_wheel", "wheel")}
+setuptools = None
+if modules["setuptools"]:
+    import setuptools as st
+    setuptools = [getattr(st, "__version__", "unknown"), os.path.dirname(st.__file__)]
+print(json.dumps({"modules": modules, "setuptools": setuptools}))
+"""
+
+
+def check_offline_toolchain(cwd):
+    """Exits 1 unless this interpreter has what pip needs to build the wheel offline.
+
+    pip runs with --no-build-isolation and --no-index, so pip, setuptools and
+    a bdist_wheel provider (setuptools' own, from 70.1, or the wheel package)
+    must already be installed. Prints the setuptools the wheel builds with.
+    """
+    try:
+        probe = subprocess.run([sys.executable, "-c", TOOLCHAIN_PROBE], cwd=cwd, capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: {e}",
+              file=sys.stderr)
+        sys.exit(1)
+    lines = probe.stdout.splitlines()
+    if probe.returncode != 0 or not lines:
+        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: "
+              f"the check exited {probe.returncode}: {probe.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    report = json.loads(lines[-1])
+    modules = report["modules"]
+    missing = [name for name, present in (
+        ("pip", modules["pip"]),
+        ("setuptools", modules["setuptools"]),
+        (BDIST_WHEEL_PROVIDER, modules["setuptools.command.bdist_wheel"] or modules["wheel"]),
+    ) if not present]
+    if missing:
+        print(f"Error: cannot build the wheel offline: {sys.executable} (Python {platform.python_version()}) "
+              f"is missing {', '.join(missing)}. protolake builds wheels with the Python toolchain's own "
+              "setuptools and never downloads one. Fix: keep the lake's Python toolchain (python.toolchain in "
+              "protolake's MODULE.bazel template) on a version whose python-build-standalone build carries "
+              "setuptools, as 3.11's does, or move the wheel build off setuptools.", file=sys.stderr)
+        sys.exit(1)
+    version, location = report["setuptools"]
+    print(f"Building the wheel offline with setuptools {version} from {location}")
 
 
 def read_bundle_version(bundle_yaml_path):
@@ -258,10 +318,14 @@ def main():
                 elif file.endswith('.py'):
                     print(f"{subindent}{file}")
 
-        # Build the wheel
+        # Build the wheel. --no-build-isolation builds with the toolchain's own
+        # setuptools, not one pip would download into a fresh environment;
+        # --no-index also stops pip's self-version check, so no index is read.
+        check_offline_toolchain(tmpdir)
         print("\nBuilding wheel...")
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "wheel", ".", "--wheel-dir", ".", "--no-deps"],
+            [sys.executable, "-m", "pip", "wheel", ".", "--wheel-dir", ".", "--no-deps",
+             "--no-build-isolation", "--no-index"],
             cwd=tmpdir,
             capture_output=True,
             text=True
