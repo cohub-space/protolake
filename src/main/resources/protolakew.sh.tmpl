@@ -36,6 +36,7 @@
 #     --registry-token TOKEN   Bearer token for registry auth (sets REGISTRY_TOKEN). The
 #                              protolake server maps this to MAVEN_PASSWORD with
 #                              MAVEN_USER=oauth2accesstoken for `maven_publish`.
+#   REGISTRY_TOKEN, NPM_REGISTRY_TOKEN, MAVEN_PASSWORD go to docker by name (-e NAME): no value on its command line.
 #
 set -euo pipefail
 
@@ -214,19 +215,22 @@ DOCKER_ARGS+=(
 
 # Pass through registry credentials if set
 if [ -n "${REGISTRY_TOKEN:-}" ]; then
-    DOCKER_ARGS+=(-e "REGISTRY_TOKEN=${REGISTRY_TOKEN}")
+    export REGISTRY_TOKEN
+    DOCKER_ARGS+=(-e REGISTRY_TOKEN)
 fi
 if [ -n "${MAVEN_USER:-}" ]; then
     DOCKER_ARGS+=(-e "MAVEN_USER=${MAVEN_USER}")
 fi
 if [ -n "${MAVEN_PASSWORD:-}" ]; then
-    DOCKER_ARGS+=(-e "MAVEN_PASSWORD=${MAVEN_PASSWORD}")
+    export MAVEN_PASSWORD
+    DOCKER_ARGS+=(-e MAVEN_PASSWORD)
 fi
 if [ -n "${NPM_REGISTRY_URL:-}" ]; then
     DOCKER_ARGS+=(-e "NPM_REGISTRY_URL=${NPM_REGISTRY_URL}")
 fi
 if [ -n "${NPM_REGISTRY_TOKEN:-}" ]; then
-    DOCKER_ARGS+=(-e "NPM_REGISTRY_TOKEN=${NPM_REGISTRY_TOKEN}")
+    export NPM_REGISTRY_TOKEN
+    DOCKER_ARGS+=(-e NPM_REGISTRY_TOKEN)
 fi
 
 # Pass through Gazelle configuration if set
