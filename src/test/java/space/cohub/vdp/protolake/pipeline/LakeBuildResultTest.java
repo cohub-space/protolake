@@ -33,6 +33,12 @@ class LakeBuildResultTest {
     private static final String PATH_AND_REASON = "cohub/build: /proto-lake/cohub-protolake/cohub/build (No such file or directory)";
     private static final String PARTIAL_WARNING = "Partial build success for target //cohub/... (exit code 1). "
         + "Some targets failed but build continued with --keep_going.";
+    private static final String SYMLINK_SKIP = "ERROR: Infinite symlink expansion, for cohub/x/loop, skipping: "
+        + "Infinite symlink expansion";
+    private static final String ADD_THE_OPTION = "To accept this build result, run protolakew build or protolakew "
+        + "publish with --allow-partial-build. The option exists only on the CLI.";
+    private static final String FIX_THE_FAILURE = "Fix the Bazel failure and retry. The CLI option "
+        + "--allow-partial-build requires a partial-success marker for a non-zero exit.";
 
     @Test
     void successfulBuildIgnoresLinesOutsideTheSkipForm() throws IOException {
@@ -41,7 +47,10 @@ class LakeBuildResultTest {
             "INFO: " + SKIP, "ERROR: while compiling: " + SKIP, "ERROR: skipping a step",
             SKIP.replace("ERROR: ", "ERROR:\t"), SKIP.replace(", for ", ", for\u00a0"),
             SKIP.replace("ERROR: ", "error: "), SKIP.replace("cohub/build, skipping:", ", skipping:"),
-            "ERROR: Failed to load package, for path, skipping: ");
+            "ERROR: Failed to load package, for path, skipping: ",
+            "WARNING: " + SYMLINK_SKIP.substring("ERROR: ".length()), "action output: " + SYMLINK_SKIP,
+            "ERROR: Infinite symlink expansion detected, for cohub/x/loop, skipping: it",
+            "ERROR: Infinite symlink expansion");
         assertThat(checkBuildResult(TARGET, 0, output, false)).isEmpty();
     }
 
@@ -52,8 +61,8 @@ class LakeBuildResultTest {
                 "command succeeded, but there were errors parsing the target pattern")) {
             String output = marker + "\n" + error + "\nINFO: timing";
             IOException refusal = refusal(1, output, false);
-            assertThat(refusal.getMessage()).contains(TARGET, "exited with code 1", error, "--allow-partial-build")
-                .doesNotContain("INFO: timing");
+            assertThat(refusal.getMessage()).contains(TARGET, "exited with code 1", error)
+                .endsWith("\n" + ADD_THE_OPTION).doesNotContain("INFO: timing", "Fix the Bazel failure");
             assertThat(refusal.getCause()).hasMessage(output);
             assertThat(checkBuildResult(TARGET, 1, output, true)).containsExactly(PARTIAL_WARNING);
         }
@@ -64,7 +73,8 @@ class LakeBuildResultTest {
         for (boolean allow : List.of(false, true)) {
             assertThat(refusal(3, "ERROR: broken build", allow).getMessage()).contains(
                 TARGET, "exited with code 3", "ERROR: broken build", "Fix the Bazel failure",
-                "--allow-partial-build requires a partial-success marker");
+                "--allow-partial-build requires a partial-success marker")
+                .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this build result");
         }
     }
 
@@ -75,13 +85,26 @@ class LakeBuildResultTest {
             "\u001b[31mERROR: \u001b[0mFailed to load package, for cohub/three, skipping: load failed");
         String skipped = "Bazel skipped packages for target " + TARGET + ":\n" + PATH_AND_REASON
             + "\ncohub/one two: permission denied\ncohub/three: load failed";
-        assertThat(refusal(0, output, false).getMessage()).contains(
-            "exited with code 0", skipped, "--allow-partial-build");
+        assertThat(refusal(0, output, false).getMessage()).contains("exited with code 0", skipped)
+            .endsWith("\n" + ADD_THE_OPTION).doesNotContain("Fix the Bazel failure");
         assertThat(checkBuildResult(TARGET, 0, output, true)).containsExactly(skipped);
         String withMarker = output + "\nBuild succeeded for 1 target";
-        assertThat(refusal(1, withMarker, false).getMessage()).contains("exited with code 1", skipped);
+        assertThat(refusal(1, withMarker, false).getMessage()).contains("exited with code 1", skipped)
+            .endsWith("\n" + ADD_THE_OPTION).doesNotContain("Fix the Bazel failure");
         assertThat(checkBuildResult(TARGET, 1, withMarker, true)).containsExactly(PARTIAL_WARNING, skipped);
-        assertThat(refusal(1, output, true).getMessage()).contains(skipped, "Fix the Bazel failure");
+        assertThat(refusal(1, output, true).getMessage()).contains(skipped, "Fix the Bazel failure")
+            .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this build result");
+    }
+
+    @Test
+    void infiniteSymlinkExpansionSkipIsRefusedByDefaultAndAcceptedWithTheOption() throws IOException {
+        String skipped = "Bazel skipped packages for target " + TARGET + ":\n"
+            + "cohub/x/loop: Infinite symlink expansion";
+        for (String line : List.of(SYMLINK_SKIP, "(12:07:31) " + SYMLINK_SKIP)) {
+            assertThat(refusal(0, line, false)).as(line).hasMessageContainingAll("exited with code 0", skipped)
+                .hasMessageEndingWith("\n" + ADD_THE_OPTION);
+            assertThat(checkBuildResult(TARGET, 0, line, true)).containsExactly(skipped);
+        }
     }
 
     @Test
@@ -98,7 +121,7 @@ class LakeBuildResultTest {
     void generatedBuildsRespectExitCodeSkipFormAndOptIn() {
         Random random = new Random(1129);
         List<String> fragments = List.of("Build succeeded for 1 target", "command succeeded", SKIP,
-            "ERROR: Failed to load package, for a, skipping: absent", "action: " + SKIP,
+            "ERROR: Failed to load package, for a, skipping: absent", SYMLINK_SKIP, "action: " + SKIP,
             "WARNING: skipping: absent", "ERROR: unrelated failure", "INFO: complete");
         for (int sample = 0; sample < 200; sample++) {
             List<String> lines = new ArrayList<>();
@@ -108,7 +131,7 @@ class LakeBuildResultTest {
             for (int i = 0; i < length; i++) {
                 int kind = random.nextInt(fragments.size());
                 marker |= kind == 0 || kind == 1;
-                skip |= kind == 2 || kind == 3;
+                skip |= kind == 2 || kind == 3 || kind == 4;
                 lines.add(fragments.get(kind));
             }
             String output = String.join("\n", lines);

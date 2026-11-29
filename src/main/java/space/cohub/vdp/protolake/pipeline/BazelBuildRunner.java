@@ -48,8 +48,10 @@ public class BazelBuildRunner {
     @Inject
     BazelCommand bazelCommand;
 
+    // Optional: an explicitly empty PROTO_LAKE_BAZEL_OPTIONS resolves to no value, which a required
+    // String refuses (SRCFG00040). Empty means no shared options, as a whitespace-only value does.
     @ConfigProperty(name = "protolake.build.bazel-options")
-    String defaultBazelOptions;
+    Optional<String> defaultBazelOptions = Optional.empty();
 
     // Allowed values for PROTOLAKE_BAZEL_CONFIG env var.
     // Each value maps to a --config=<name> flag in Bazel, which selects
@@ -532,11 +534,14 @@ public class BazelBuildRunner {
     private static final Pattern ERROR_PREFIX = Pattern.compile("(?:\\(\\d{2}:\\d{2}:\\d{2}\\) )?ERROR: ");
     private static final Pattern COLOR = Pattern.compile("\u001b\\[[0-9;]*m");
 
-    // Bazel 8.5.1's ProcessPackageDirectory reports a skip only in the console line. No flag,
-    // exit code or structured build event identifies it, so rewording the line could let a skip through.
+    // The four prefixes are the ones Bazel 8.5.1's ProcessPackageDirectory passes to its
+    // reportErrorAndReturn, which prints this line for a directory it skips under a recursive
+    // pattern; the fourth is FileSymlinkInfiniteExpansionException's message. No flag, exit code or
+    // structured build event identifies a skip, so the console line is its only source: a Bazel
+    // that rewords the line, or skips from a new call site, lets a skip through.
     private static final Pattern SKIPPED_PACKAGE = Pattern.compile(
-        "(?:Failed to get information about path|Failed to load package|Failed to list directory contents)"
-            + ", for (.+?), skipping: (.+)", Pattern.DOTALL);
+        "(?:Failed to get information about path|Failed to load package|Failed to list directory contents"
+            + "|Infinite symlink expansion), for (.+?), skipping: (.+)", Pattern.DOTALL);
 
     static List<String> checkBuildResult(String target, int exitCode, String output, boolean allowPartialBuild)
             throws IOException {
@@ -579,8 +584,8 @@ public class BazelBuildRunner {
                 message.add("Fix the Bazel failure and retry. The CLI option --allow-partial-build "
                     + "requires a partial-success marker for a non-zero exit.");
             } else {
-                message.add("To accept this build result on the CLI, add --allow-partial-build "
-                    + "to the same protolakew build or protolakew publish command.");
+                message.add("To accept this build result, run protolakew build or protolakew publish "
+                    + "with --allow-partial-build. The option exists only on the CLI.");
             }
             throw new IOException(String.join("\n", message), new IOException(output));
         }
@@ -627,11 +632,9 @@ public class BazelBuildRunner {
      */
     private List<String> sharedOptions(Map<String, String> actionEnvs) {
         List<String> args = new ArrayList<>();
-        if (defaultBazelOptions != null && !defaultBazelOptions.isEmpty()) {
-            for (String option : defaultBazelOptions.split(" ")) {
-                if (!option.trim().isEmpty()) {
-                    args.add(option.trim());
-                }
+        for (String option : defaultBazelOptions.orElse("").split(" ")) {
+            if (!option.trim().isEmpty()) {
+                args.add(option.trim());
             }
         }
 
