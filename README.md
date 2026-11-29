@@ -80,11 +80,10 @@ Bundle versions are bumped automatically based on
 **Manual flag-based.** For ad-hoc publishes:
 
 ```bash
-./protolakew publish \
+REGISTRY_TOKEN="$(gcloud auth print-access-token)" ./protolakew publish \
   --maven-repo https://us-central1-maven.pkg.dev/PROJECT/maven-internal \
   --pypi-repo  https://us-central1-python.pkg.dev/PROJECT/python-internal/ \
-  --npm-registry-url https://us-central1-npm.pkg.dev/PROJECT/npm-internal/ \
-  --registry-token "$(gcloud auth print-access-token)"
+  --npm-registry-url https://us-central1-npm.pkg.dev/PROJECT/npm-internal/
 ```
 
 The bearer token maps internally to `MAVEN_USER=oauth2accesstoken` +
