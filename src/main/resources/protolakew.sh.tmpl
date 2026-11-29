@@ -12,6 +12,9 @@
 #                              Required by tag-driven release workflows that
 #                              publish only the bundle whose tag fired.
 #     validate                 Lint / validate without building
+#     pin                      Pin the lake's Maven artifacts in maven_install.json
+#                              (resolves from Maven Central); commit the file.
+#                              Run again when a build fails on a stale lock.
 #     create-bundle            Scaffold a new bundle directory
 #
 #   Docker flags:

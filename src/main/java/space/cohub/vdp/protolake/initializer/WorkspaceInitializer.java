@@ -30,6 +30,12 @@ import java.util.Set;
 public class WorkspaceInitializer {
     private static final Logger LOG = Logger.getLogger(WorkspaceInitializer.class);
 
+    /**
+     * The lake's rules_jvm_external lock, in the lake root: {@code ./protolakew pin}
+     * writes it, and MODULE.bazel pins the lake's Maven artifacts to it while it exists.
+     */
+    public static final String MAVEN_LOCK_FILE = "maven_install.json";
+
     @Inject
     TemplateEngine templateEngine;
 
@@ -85,9 +91,11 @@ public class WorkspaceInitializer {
 
     /**
      * Creates MODULE.bazel with all necessary dependencies.
-     * This is a template file that needs variable substitution.
+     * This is a template file that needs variable substitution. When the lake
+     * root holds {@link #MAVEN_LOCK_FILE}, maven.install pins its artifacts to it.
+     * Package-private so a test can render it without the rest of the workspace.
      */
-    private void createModuleBazel(Lake lake) throws IOException {
+    void createModuleBazel(Lake lake) throws IOException {
         Map<String, Object> context = buildTemplateContext(lake);
         context.put("cohub_api_version", CohubApiModule.VERSION);
         context.put("cohub_api_module_path", cohubApiModule.path().toString());
@@ -142,9 +150,15 @@ public class WorkspaceInitializer {
         }
         
         Path lakePath = LakeUtil.getLocalPath(lake, basePath);
+        String lakeName = LakeUtil.extractLakeId(lake.getName());
+        boolean mavenLocked = Files.isRegularFile(lakePath.resolve(MAVEN_LOCK_FILE));
+        context.put("maven_lock_file", mavenLocked);
+        if (!mavenLocked) {
+            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes, as the lake root has no %s. "
+                    + "Run ./protolakew pin and commit %s.", lakeName, MAVEN_LOCK_FILE, MAVEN_LOCK_FILE);
+        }
         Path modulePath = lakePath.resolve("MODULE.bazel");
         templateEngine.renderToFile("bazel/MODULE.bazel.tmpl", context, modulePath);
-        String lakeName = LakeUtil.extractLakeId(lake.getName());
         LOG.debugf("Created MODULE.bazel for lake: %s", lakeName);
     }
 
