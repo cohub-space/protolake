@@ -54,7 +54,10 @@ class AllowPartialBuildOptionTest {
                 Runnable parsed = (Runnable) cli.parseArgs(args.toArray(String[]::new)).subcommand()
                     .commandSpec().userObject();
                 assertThatThrownBy(parsed::run).isInstanceOf(CommandLine.ExecutionException.class)
-                    .hasMessageContaining(scoped ? "//api/..." : "//...").hasMessageContaining("--allow-partial-build");
+                    .hasMessageContaining(scoped ? "//api/..." : "//...")
+                    .hasMessageEndingWith("\nTo accept this build result, run protolakew build or protolakew "
+                        + "publish with --allow-partial-build. The option exists only on the CLI.")
+                    .hasMessageNotContaining("Fix the Bazel failure");
                 assertThat(cli.execute(args.toArray(String[]::new))).isEqualTo(1);
                 args.add("--allow-partial-build");
                 assertThat(cli.execute(args.toArray(String[]::new))).isZero();
