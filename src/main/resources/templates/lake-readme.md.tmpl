@@ -77,17 +77,16 @@ By default, `--install-local` publishes artifacts to local caches:
 
 ### Remote publishing
 
-Pass registry URLs and a token via CLI flags or environment variables:
+Pass registry URLs as flags and the token through the environment.
 
 ```bash
-./protolakew build --install-local \
+REGISTRY_TOKEN="$REGISTRY_TOKEN" ./protolakew build --install-local \
   --maven-repo  https://maven.example.com/repository/releases \
   --pypi-repo   https://pypi.example.com/simple \
-  --npm-registry-url https://npm.example.com/ \
-  --registry-token "$REGISTRY_TOKEN"
+  --npm-registry-url https://npm.example.com/
 ```
 
-Or export the equivalent environment variables (`MAVEN_REPO`, `PYPI_REPO`, `NPM_REGISTRY_URL`, `REGISTRY_TOKEN`).
+Or export `MAVEN_REPO`, `PYPI_REPO`, `NPM_REGISTRY_URL`, `NPM_PUBLISH_MODE=registry`, and `REGISTRY_TOKEN`.
 
 ## Configuration
 
