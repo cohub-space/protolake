@@ -28,8 +28,13 @@ public final class ForwardedRegistryTokens {
     /** The option an invocation that can build ends with while a token is forwarded. */
     public static final String NO_UPLOAD = "--remote_upload_local_results=false";
 
-    // Bazel's commands that run actions. info, query, cquery, aquery, fetch and clean run none,
-    // so they upload nothing to a cache.
+    // The commands read as running actions, and so as able to upload their results. info, query,
+    // cquery, aquery, fetch and clean run none.
+    //
+    // Two known differences from the way Bazel reads a command line; ProtoLake passes neither:
+    // - mobile-install runs actions too, and is not in the set;
+    // - a startup option that takes its value as a separate word before the command
+    //   (--output_base /path build): command() would read the value as the command.
     private static final Set<String> BUILD_COMMANDS = Set.of("build", "run", "test", "coverage");
 
     private ForwardedRegistryTokens() {
