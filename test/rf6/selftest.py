@@ -312,7 +312,7 @@ def shim_part(scratch):
         check(done.returncode == 0, "%s exited %d: %s" % (argv[:2], done.returncode, done.stdout.decode()[-400:]))
 
     def header(ordinal):
-        return "--remote_cache_header=x-rf6-invocation=p07.%d" % ordinal
+        return "--remote_header=x-rf6-invocation=p07.%d" % ordinal
 
     def events(seq):
         return "--build_event_json_file=%s/inv-%d.bep.json" % (out, seq)

@@ -6,9 +6,9 @@
 #
 # For every invocation it records the arguments exactly as they were passed (inv-<n>.argv,
 # one per line). For an invocation that can build it then writes the rf6 aspect's salts
-# (rf6/hit.txt from the command and its targets, the same in every pass; rf6/miss.txt fresh),
-# tags the invocation's cache requests with x-rf6-invocation and writes its build events
-# (inv-<n>.bep.json), both right after the command word so the caller's own options keep
+# (rf6/hit.txt from the command and its targets, the same in every pass; rf6/miss.txt fresh).
+# It inserts the remote header x-rf6-invocation for the HTTP cache recorder and the build-event
+# path (inv-<n>.bep.json) right after the command word so the caller's own options keep
 # their order and the last word. In warm-up mode it appends --remote_cache= last, so no
 # invocation of the warm-up pass, which fills the repository cache, reaches a remote cache.
 #
@@ -63,7 +63,7 @@ if [ -d rf6 ]; then
     printf '%s miss %s %s\n' "$run_id" "$pass_id" "$seq" > rf6/miss.txt
 fi
 
-extra=("--remote_cache_header=x-rf6-invocation=$pass_id.$n" "--build_event_json_file=$out/inv-$seq.bep.json")
+extra=("--remote_header=x-rf6-invocation=$pass_id.$n" "--build_event_json_file=$out/inv-$seq.bep.json")
 last=()
 if [ "${RF6_MODE:-}" = warmup ]; then
     last=("--remote_cache=")
