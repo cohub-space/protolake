@@ -31,7 +31,7 @@ build --show_progress_rate_limit=5
 build --incompatible_enable_cc_toolchain_resolution
 build --incompatible_strict_action_env
 
-# Publish genrules need filesystem access for local install
+# Run genrules locally, including those that generate Maven POMs
 build --strategy=Genrule=local
 
 # Proto compilation with protoc-gen-es needs host filesystem access

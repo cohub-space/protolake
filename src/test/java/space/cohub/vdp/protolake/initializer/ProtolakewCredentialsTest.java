@@ -9,9 +9,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,19 +21,12 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.abort;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Runs the protolakew template, rendered as {@link WorkspaceInitializer} renders it, against a
- * stand-in {@code docker} first on the PATH, and pins how the registry credentials reach the
- * container: each one that is set and non-empty goes as {@code -e NAME} alone, docker reading the
- * value from protolakew's environment, so no value is on docker's command line. A
- * {@code --registry-token} value starts as a shell variable, so protolakew exports it. A
- * credential that is unset or empty is not passed.
- *
- * <p>protolakew runs under bash with an environment built from nothing (PATH, a HOME in the temp
- * folder, and what each case sets), so only the test's own values can reach it. Skipped when
- * bash is not on the PATH.
+ * Runs the rendered wrapper in a fresh environment. Its PATH contains a recording docker
+ * stand-in and the utilities the wrapper calls. Only dummy credentials are used.
  */
 class ProtolakewCredentialsTest {
 
@@ -50,31 +45,79 @@ class ProtolakewCredentialsTest {
     private Path lake;
     private Path home;
     private Path bin;
-    private Path records;
 
     @BeforeEach
-    void setUp() throws IOException {
+    void setUp() throws Exception {
         bash = bashOnPath();
         assumeTrue(bash != null, "bash not available on PATH");
         lake = Files.createDirectories(tempDir.resolve("lake"));
         home = Files.createDirectories(tempDir.resolve("home"));
         bin = Files.createDirectories(tempDir.resolve("bin"));
-        records = Files.createDirectories(tempDir.resolve("records"));
         Files.writeString(lake.resolve("protolakew"), render("cred-lake", ""));
-        // The stand-in starts no container. It records its argv and the credentials in its
-        // environment NUL-separated, since a value may hold any printable character.
-        Path docker = Files.writeString(bin.resolve("docker"), String.join("\n",
-                "#!" + bash,
-                "printf '%s\\0' \"$@\" > '" + records.resolve("argv") + "'",
-                ": > '" + records.resolve("env") + "'",
-                "for name in " + String.join(" ", CREDENTIALS) + "; do",
-                "  if [ -n \"${!name+x}\" ]; then",
-                "    printf '%s\\0%s\\0' \"$name\" \"${!name}\" >> '" + records.resolve("env") + "'",
-                "  fi",
-                "done",
-                "exit 0",
-                ""));
-        assertThat(docker.toFile().setExecutable(true)).isTrue();
+
+        String sha256 = Files.isExecutable(Path.of("/usr/bin/shasum"))
+                ? "/usr/bin/shasum -a 256" : systemTool("sha256sum").toString();
+        Path docker = executable("docker", """
+                set -eu -o pipefail
+                echo docker >> "$RECORDS/events"
+                printf '%s\\0' "$@" >> "$RECORDS/argv"
+                for name in CREDENTIAL_NAMES; do
+                    if [ -n "${!name+x}" ]; then
+                        hash=$(printf '%s' "${!name}" | SHA256)
+                        echo "${hash%% *}" >> "$RECORDS/env"
+                    else
+                        echo unset >> "$RECORDS/env"
+                    fi
+                done
+                """.replace("CREDENTIAL_NAMES", String.join(" ", CREDENTIALS)).replace("SHA256", sha256));
+
+        // Execute the actual stand-in before starting the wrapper (e.g. @TempDir may be noexec).
+        assumeTrue(Files.isExecutable(docker), "stand-in docker lacks execute permission in the test directory");
+        ProcessBuilder probe = new ProcessBuilder(docker.toString());
+        probe.environment().clear();
+        probe.environment().put("RECORDS", tempDir.toString());
+        Process process;
+        try {
+            process = probe.start();
+        } catch (IOException e) {
+            abort("Cannot execute the stand-in docker before starting protolakew: " + e.getMessage());
+            return;
+        }
+        if (!process.waitFor(10, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("stand-in docker probe timed out");
+        }
+        assertThat(process.exitValue()).as("stand-in docker probe failed: %s",
+                new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8)).isZero();
+        assertThat(Files.readAllLines(tempDir.resolve("events"))).containsExactly("docker");
+
+        for (String tool : List.of("dirname", "mkdir", "rmdir", "touch", "cut", "cksum", "shasum")) {
+            // An empty shasum result exercises the wrapper's cksum fallback under --local-root.
+            String action = tool.equals("shasum")
+                    ? "while IFS= read -r line; do :; done" : "exec " + systemTool(tool) + " \"$@\"";
+            executable(tool, """
+                    set -eu
+                    state=unset
+                    if [ -n "${REGISTRY_TOKEN+set}" ]; then state=set; fi
+                    echo "${0##*/} $state" >> "$RECORDS/events"
+                    """ + action + "\n");
+        }
+    }
+
+    private Path executable(String name, String body) throws IOException {
+        Path script = Files.writeString(bin.resolve(name), "#!" + bash + "\n" + body);
+        assertThat(script.toFile().setExecutable(true)).as("make test %s executable", script).isTrue();
+        return script;
+    }
+
+    private static Path systemTool(String name) {
+        for (String dir : List.of("/usr/bin", "/bin")) {
+            Path path = Path.of(dir, name);
+            if (Files.isExecutable(path)) {
+                return path;
+            }
+        }
+        throw new AssertionError("Missing system utility for the stand-in: " + name);
     }
 
     @Test
@@ -100,10 +143,7 @@ class ProtolakewCredentialsTest {
             assertThat(run.argv()).as("docker argv").noneMatch(a -> a.contains(env.get(name)));
             assertThat(run.output()).as("protolakew output").doesNotContain(env.get(name));
         }
-        assertThat(run.container()).isEqualTo(Map.of(
-                "REGISTRY_TOKEN", env.get("REGISTRY_TOKEN"),
-                "MAVEN_PASSWORD", env.get("MAVEN_PASSWORD"),
-                "NPM_REGISTRY_TOKEN", env.get("NPM_REGISTRY_TOKEN")));
+        assertThat(run.forwardedDigests()).isEqualTo(digests(env));
     }
 
     @Test
@@ -117,7 +157,59 @@ class ProtolakewCredentialsTest {
         assertThat(run.argv()).as("docker argv").noneMatch(a -> a.contains(token));
         assertThat(run.output()).as("protolakew output").doesNotContain(token);
         assertThat(run.argv()).endsWith(IMAGE, "publish", "--bundle", "cohub/vdp");
-        assertThat(run.container()).isEqualTo(Map.of("REGISTRY_TOKEN", token));
+        assertThat(run.forwardedDigests()).isEqualTo(digests(Map.of("REGISTRY_TOKEN", token)));
+        assertFlagChildren(run, "dirname", "mkdir", "touch");
+    }
+
+    @Test
+    void registryTokenFlag_staysOutOfLocalRootChildren() throws Exception {
+        Path root = tempDir.resolve("local-root");
+        Files.createDirectories(root.resolve("protolake.db"));
+        String token = "dummy-local-root-token";
+        DockerRun run = protolakew(Map.of(), "--registry-token", token, "--local-root", root.toString(), "build");
+        assertFlagChildren(run, "dirname", "mkdir", "rmdir", "touch", "shasum", "cut", "cksum");
+        assertThat(run.argv()).noneMatch(a -> a.contains(token));
+        assertThat(run.output()).doesNotContain(token);
+        assertThat(run.forwardedDigests()).isEqualTo(digests(Map.of("REGISTRY_TOKEN", token)));
+    }
+
+    private static void assertFlagChildren(DockerRun run, String... tools) {
+        List<String> children = run.events().stream().filter(e -> !e.equals("docker")).toList();
+        assertThat(children.stream().distinct().toList()).as("REGISTRY_TOKEN in wrapper children")
+                .containsExactlyInAnyOrderElementsOf(Arrays.stream(tools).map(tool -> tool + " unset").toList());
+    }
+
+    @Test
+    void environmentCredentials_stayOutOfBashTrace() throws Exception {
+        Map<String, String> env = Map.of("REGISTRY_TOKEN", "dummy-registry-trace",
+                "MAVEN_PASSWORD", "dummy-maven-trace", "NPM_REGISTRY_TOKEN", "dummy-npm-trace");
+        DockerRun run = dockerRun(invoke(env, List.of("-x"), "build"));
+        assertThat(run.output().lines().anyMatch(line -> line.startsWith("+ exec docker run ")))
+                .as("expected a traced docker invocation").isTrue();
+        for (String name : CREDENTIALS) {
+            assertThat(run.output().contains(env.get(name))).as("bash -x disclosed %s", name).isFalse();
+        }
+    }
+
+    @Test
+    void equalsForm_isRefusedBeforeAnyChild() throws Exception {
+        String token = "dummy-refusal-marker";
+        WrapperRun refused = invoke(Map.of(), List.of(), "--local-root", tempDir.resolve("root").toString(),
+                "publish", "--registry-token=" + token);
+        assertThat(refused.status()).as("--registry-token=VALUE exit status").isOne();
+        assertThat(refused.events()).as("children before refusal").isEmpty();
+        assertThat(refused.output()).contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
+                .doesNotContain(token);
+
+        Map<String, String> env = Map.of("REGISTRY_TOKEN", token);
+        assertThat(protolakew(env, "publish").forwardedDigests()).isEqualTo(digests(env));
+        assertThat(protolakew(Map.of(), "--registry-token", token, "publish").forwardedDigests())
+                .isEqualTo(digests(env));
+
+        // The separate argument to a supported flag can itself look like an option.
+        String operand = "--registry-token=" + token;
+        assertThat(protolakew(Map.of(), "--registry-token", operand, "publish").forwardedDigests())
+                .isEqualTo(digests(Map.of("REGISTRY_TOKEN", operand)));
     }
 
     @Test
@@ -171,48 +263,47 @@ class ProtolakewCredentialsTest {
             assertThat(passed(run.argv(), CREDENTIALS)).as(context)
                     .containsExactlyElementsOf(expected.keySet());
             assertThat(withoutCredentials(run.argv())).as(context).isEqualTo(reference);
-            assertThat(run.container()).as(context).isEqualTo(expected);
+            assertThat(run.forwardedDigests()).as(context).isEqualTo(digests(expected));
         }
     }
 
-    /**
-     * What the stand-in docker recorded, its argv and the credentials set in its environment, and
-     * what protolakew printed.
-     */
-    private record DockerRun(List<String> argv, Map<String, String> env, String output) {
-
-        /**
-         * The credentials docker would hand the container: {@code -e NAME=value} as given, and
-         * {@code -e NAME} with docker's own value, when its environment has the name.
-         */
-        Map<String, String> container() {
-            Map<String, String> container = new HashMap<>();
-            for (String element : passed(argv, CREDENTIALS)) {
-                int eq = element.indexOf('=');
-                if (eq >= 0) {
-                    container.put(element.substring(0, eq), element.substring(eq + 1));
-                } else if (env.containsKey(element)) {
-                    container.put(element, env.get(element));
-                }
+    private static Map<String, String> digests(Map<String, String> values) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        Map<String, String> result = new HashMap<>();
+        for (String name : CREDENTIALS) {
+            if (values.containsKey(name)) {
+                byte[] value = values.get(name).getBytes(StandardCharsets.UTF_8);
+                result.put(name, HexFormat.of().formatHex(sha.digest(value)));
             }
-            return container;
         }
+        return result;
     }
+
+    private record WrapperRun(int status, String output, Path records, List<String> events) { }
+
+    private record DockerRun(List<String> argv, Map<String, String> forwardedDigests, String output,
+                             List<String> events) { }
 
     private DockerRun protolakew(Map<String, String> env, String... args) throws Exception {
-        Path argvFile = records.resolve("argv");
-        Path envFile = records.resolve("env");
-        Files.deleteIfExists(argvFile);
-        Files.deleteIfExists(envFile);
-        List<String> command = new ArrayList<>(List.of(bash, lake.resolve("protolakew").toString()));
+        return dockerRun(invoke(env, List.of(), args));
+    }
+
+    private WrapperRun invoke(Map<String, String> env, List<String> bashOptions, String... args) throws Exception {
+        Path records = Files.createTempDirectory(tempDir, "run-");
+        Path events = Files.createFile(records.resolve("events"));
+        List<String> command = new ArrayList<>(List.of(bash));
+        command.addAll(bashOptions);
+        command.add(lake.resolve("protolakew").toString());
         command.addAll(List.of(args));
-        Path log = tempDir.resolve("protolakew.log");
+        Path log = records.resolve("protolakew.log");
         ProcessBuilder builder = new ProcessBuilder(command)
                 .directory(lake.toFile())
                 .redirectErrorStream(true)
                 .redirectOutput(log.toFile());
         builder.environment().clear();
-        builder.environment().put("PATH", bin + ":/usr/bin:/bin");
+        builder.environment().put("PATH", bin.toString());
+        builder.environment().put("RECORDS", records.toString());
+        builder.environment().put("TMPDIR", tempDir.toString());
         builder.environment().put("HOME", home.toString());
         builder.environment().putAll(env);
         Process process = builder.start();
@@ -226,19 +317,28 @@ class ProtolakewCredentialsTest {
                 process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
             }
         }
-        String output = Files.readString(log);
-        assertThat(finished).as("protolakew under %s timed out; output:\n%s", bash, output).isTrue();
-        assertThat(process.exitValue()).as("protolakew under %s; output:\n%s", bash, output).isZero();
-        assertThat(argvFile).as("the stand-in docker ran; output:\n%s", output).exists();
+        assertThat(finished).as("protolakew under %s timed out", bash).isTrue();
+        return new WrapperRun(process.exitValue(), Files.readString(log), records, Files.readAllLines(events));
+    }
 
-        List<String> argv = nulSeparated(argvFile);
+    private DockerRun dockerRun(WrapperRun run) throws IOException {
+        assertThat(run.status()).as("protolakew exit status").isZero();
+        assertThat(run.events().stream().filter("docker"::equals).count()).as("docker calls").isEqualTo(1);
+        List<String> argv = nulSeparated(run.records().resolve("argv"));
         assertThat(argv).as("docker argv").startsWith("run").contains(IMAGE);
-        Map<String, String> received = new HashMap<>();
-        List<String> pairs = nulSeparated(envFile);
-        for (int i = 0; i + 1 < pairs.size(); i += 2) {
-            received.put(pairs.get(i), pairs.get(i + 1));
+        List<String> hashes = Files.readAllLines(run.records().resolve("env"));
+        assertThat(hashes).as("docker credential records").hasSameSizeAs(CREDENTIALS);
+        List<String> forwarded = passed(argv, CREDENTIALS);
+        Map<String, String> digests = new HashMap<>();
+        for (int i = 0; i < CREDENTIALS.size(); i++) {
+            String name = CREDENTIALS.get(i);
+            String hash = hashes.get(i);
+            assertThat(hash).as("docker environment record for %s", name).matches("unset|[0-9a-f]{64}");
+            if (forwarded.contains(name) && !hash.equals("unset")) {
+                digests.put(name, hash);
+            }
         }
-        return new DockerRun(argv, received, output);
+        return new DockerRun(argv, digests, run.output(), run.events());
     }
 
     /** The element after each {@code -e} that passes one of {@code names}, in order. */
@@ -314,10 +414,11 @@ class ProtolakewCredentialsTest {
                 continue;
             }
             try {
-                Process process = new ProcessBuilder(candidate.toString(), "--version")
+                ProcessBuilder probe = new ProcessBuilder(candidate.toString(), "--version")
                         .redirectErrorStream(true)
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                        .start();
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                probe.environment().clear();
+                Process process = probe.start();
                 if (process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0) {
                     return candidate.toString();
                 }

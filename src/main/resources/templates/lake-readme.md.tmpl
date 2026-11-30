@@ -126,6 +126,7 @@ jobs:
         env:
           MAVEN_REPO: $\{secrets.MAVEN_REPO\}
           PYPI_REPO: $\{secrets.PYPI_REPO\}
+          NPM_PUBLISH_MODE: registry
           NPM_REGISTRY_URL: $\{secrets.NPM_REGISTRY_URL\}
           REGISTRY_TOKEN: $\{secrets.REGISTRY_TOKEN\}
         run: ./protolakew build --install-local
@@ -138,7 +139,7 @@ jobs:
 | `PROTOLAKE_IMAGE` | Docker image to use | `ghcr.io/cohub-space/protolake:latest` |
 | `MAVEN_REPO` | Maven repository URL or local path | `~/.m2/repository` |
 | `PYPI_REPO` | PyPI repository URL or local path | `~/.cache/pip/simple` |
-| `NPM_PUBLISH_MODE` | npm publish mode: `file`, `link`, or `registry` | `file` |
+| `NPM_PUBLISH_MODE` | npm publish mode (use `registry` for remote publishing) | `skip` |
 | `NPM_REGISTRY_URL` | npm registry URL (when mode=registry) | — |
 | `REGISTRY_TOKEN` | Bearer token for remote registries | — |
 | `PROTOLAKE_GAZELLE_SOURCE_PATH` | Local path to protolake-gazelle (dev override) | — |
