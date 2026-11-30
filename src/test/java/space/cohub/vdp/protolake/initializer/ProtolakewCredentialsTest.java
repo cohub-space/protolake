@@ -1,7 +1,9 @@
 package space.cohub.vdp.protolake.initializer;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -34,6 +36,7 @@ class ProtolakewCredentialsTest {
     private static final List<String> CREDENTIALS =
             List.of("REGISTRY_TOKEN", "MAVEN_PASSWORD", "NPM_REGISTRY_TOKEN");
     private static final String IMAGE = "ghcr.io/cohub-space/protolake:latest";
+    private static final String REFUSAL_MARKER = "dummy-refusal-marker";
     /** Fixed, so a failure reproduces; each message names its iteration. */
     private static final long SEED = 1129L;
     private static final int ITERATIONS = 50;
@@ -193,23 +196,38 @@ class ProtolakewCredentialsTest {
 
     @Test
     void equalsForm_isRefusedBeforeAnyChild() throws Exception {
-        String token = "dummy-refusal-marker";
-        WrapperRun refused = invoke(Map.of(), List.of(), "--local-root", tempDir.resolve("root").toString(),
-                "publish", "--registry-token=" + token);
+        assertEqualsFormRefused("--local-root", tempDir.resolve("root").toString(),
+                "publish", "--registry-token=" + REFUSAL_MARKER);
+
+        Map<String, String> env = Map.of("REGISTRY_TOKEN", REFUSAL_MARKER);
+        assertThat(protolakew(env, "publish").forwardedDigests()).isEqualTo(digests(env));
+        assertThat(protolakew(Map.of(), "--registry-token", REFUSAL_MARKER, "publish").forwardedDigests())
+                .isEqualTo(digests(env));
+    }
+
+    @TestFactory
+    List<DynamicTest> equalsForm_isRefusedAsAnOperand() {
+        String operand = "--registry-token=" + REFUSAL_MARKER;
+        return List.of(
+                refusedOperand("--registry-token", operand),
+                refusedOperand("--maven-repo", operand),
+                refusedOperand("--local-root", operand),
+                refusedOperand("--pypi-repo", operand),
+                refusedOperand("--npm-registry-url", operand),
+                refusedOperand("--pull", operand),
+                refusedOperand("--js-target", operand));
+    }
+
+    private DynamicTest refusedOperand(String option, String operand) {
+        return DynamicTest.dynamicTest(option, () -> assertEqualsFormRefused(option, operand, "publish"));
+    }
+
+    private void assertEqualsFormRefused(String... args) throws Exception {
+        WrapperRun refused = invoke(Map.of(), List.of(), args);
         assertThat(refused.status()).as("--registry-token=VALUE exit status").isOne();
         assertThat(refused.events()).as("children before refusal").isEmpty();
         assertThat(refused.output()).contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
-                .doesNotContain(token);
-
-        Map<String, String> env = Map.of("REGISTRY_TOKEN", token);
-        assertThat(protolakew(env, "publish").forwardedDigests()).isEqualTo(digests(env));
-        assertThat(protolakew(Map.of(), "--registry-token", token, "publish").forwardedDigests())
-                .isEqualTo(digests(env));
-
-        // The separate argument to a supported flag can itself look like an option.
-        String operand = "--registry-token=" + token;
-        assertThat(protolakew(Map.of(), "--registry-token", operand, "publish").forwardedDigests())
-                .isEqualTo(digests(Map.of("REGISTRY_TOKEN", operand)));
+                .doesNotContain(REFUSAL_MARKER);
     }
 
     @Test

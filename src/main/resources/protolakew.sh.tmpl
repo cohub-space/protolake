@@ -55,15 +55,12 @@ else
     MOUNT_TARGET="/proto-lake/${LAKE_NAME}"
 fi
 
-# Check option positions before dirname or --local-root starts a child. Skip each wrapper option's operand.
+# Refuse any argument beginning with --registry-token= before starting a child.
 for ((arg_index=1; arg_index <= $#; arg_index++)); do
     case "${!arg_index}" in
         --registry-token=*)
             echo "ERROR: --registry-token=VALUE is unsupported. Set REGISTRY_TOKEN in the environment or use --registry-token VALUE." >&2
             exit 1
-            ;;
-        --local-root|--maven-repo|--pypi-repo|--npm-registry-url|--registry-token|--pull|--js-target)
-            ((arg_index++))
             ;;
     esac
 done
