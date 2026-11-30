@@ -8,12 +8,14 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 /** Exercises the build through its callers with a supplied Bazel result and no external tools. */
 public class BuildPipelineFixture {
-    public static BuildOrchestrator withResult(Path root, int exit, String output) throws Exception {
+    public static BuildOrchestrator withResult(Path root, BazelCommand bazel, int exit, String output) throws Exception {
         BuildOrchestrator pipeline = new BuildOrchestrator();
         pipeline.basePath = root.toString();
         pipeline.workspaceInitializer = mock(WorkspaceInitializer.class);
@@ -26,11 +28,13 @@ public class BuildPipelineFixture {
         pipeline.apiSpecRunner = mock(ApiSpecRunner.class);
         when(pipeline.apiSpecRunner.run(any(), anyString(), any())).thenReturn(new ApiSpecRunner.Result(List.of()));
 
-        BazelCommand bazel = mock(BazelCommand.class);
         when(bazel.runWithResult(any(), any(String[].class))).thenReturn(new BazelCommand.CommandResult(output, exit));
-        when(bazel.runWithOutput(any(), eq("query"), anyString(), eq("--output=label"))).thenReturn("");
-        pipeline.bazelBuildRunner = new BazelBuildRunner();
+        when(bazel.runWithOutput(any(), eq("query"), anyString(), eq("--output=label")))
+            .thenThrow(new AssertionError("Build tests must not query publish targets"));
+        pipeline.bazelBuildRunner = spy(new BazelBuildRunner());
         pipeline.bazelBuildRunner.bazelCommand = bazel;
+        doAnswer(call -> call.getArgument(2)).when(pipeline.bazelBuildRunner)
+            .publishLocal(any(), anyString(), any(), any());
         return pipeline;
     }
 }

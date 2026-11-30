@@ -8,6 +8,7 @@ import protolake.v1.Lake;
 import protolake.v1.PhaseStatus;
 import protolake.v1.TargetBuildInfo;
 import space.cohub.vdp.protolake.operation.InMemoryOperationManager;
+import space.cohub.vdp.protolake.util.bazel.BazelCommand;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -35,10 +36,11 @@ class LakeBuildResultTest {
         + "Some targets failed but build continued with --keep_going.";
     private static final String SYMLINK_SKIP = "ERROR: Infinite symlink expansion, for cohub/x/loop, skipping: "
         + "Infinite symlink expansion";
-    private static final String ADD_THE_OPTION = "To accept this build result, run protolakew build or protolakew "
-        + "publish with --allow-partial-build. The option exists only on the CLI.";
-    private static final String FIX_THE_FAILURE = "Fix the Bazel failure and retry. The CLI option "
-        + "--allow-partial-build requires a partial-success marker for a non-zero exit.";
+    private static final String ADD_THE_OPTION = "Fix the problem Bazel reported and run the build again. "
+        + "To accept this partial result on the CLI, rerun the same protolakew build or protolakew publish "
+        + "command with --allow-partial-build added. gRPC builds have no such option.";
+    private static final String FIX_THE_FAILURE = "Fix the Bazel failure and retry. Bazel did not report partial "
+        + "success, so the CLI option --allow-partial-build does not apply.";
 
     @Test
     void successfulBuildIgnoresLinesOutsideTheSkipForm() throws IOException {
@@ -73,8 +75,8 @@ class LakeBuildResultTest {
         for (boolean allow : List.of(false, true)) {
             assertThat(refusal(3, "ERROR: broken build", allow).getMessage()).contains(
                 TARGET, "exited with code 3", "ERROR: broken build", "Fix the Bazel failure",
-                "--allow-partial-build requires a partial-success marker")
-                .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this build result");
+                "--allow-partial-build does not apply")
+                .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this partial result");
         }
     }
 
@@ -93,7 +95,7 @@ class LakeBuildResultTest {
             .endsWith("\n" + ADD_THE_OPTION).doesNotContain("Fix the Bazel failure");
         assertThat(checkBuildResult(TARGET, 1, withMarker, true)).containsExactly(PARTIAL_WARNING, skipped);
         assertThat(refusal(1, output, true).getMessage()).contains(skipped, "Fix the Bazel failure")
-            .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this build result");
+            .endsWith("\n" + FIX_THE_FAILURE).doesNotContain("To accept this partial result");
     }
 
     @Test
@@ -102,7 +104,7 @@ class LakeBuildResultTest {
             + "cohub/x/loop: Infinite symlink expansion";
         for (String line : List.of(SYMLINK_SKIP, "(12:07:31) " + SYMLINK_SKIP)) {
             assertThat(refusal(0, line, false)).as(line).hasMessageContainingAll("exited with code 0", skipped)
-                .hasMessageEndingWith("\n" + ADD_THE_OPTION);
+                .hasMessageEndingWith("\n" + ADD_THE_OPTION).hasMessageNotContaining("Fix the Bazel failure");
             assertThat(checkBuildResult(TARGET, 0, line, true)).containsExactly(skipped);
         }
     }
@@ -149,7 +151,7 @@ class LakeBuildResultTest {
 
     @Test
     void grpcBuildStoresTheRefusalInItsFailedPhaseAndTarget(@TempDir Path root) throws Exception {
-        var pipeline = BuildPipelineFixture.withResult(root, 0, SKIP);
+        var pipeline = BuildPipelineFixture.withResult(root, mock(BazelCommand.class), 0, SKIP);
         pipeline.operationManager = mock(InMemoryOperationManager.class);
         when(pipeline.operationManager.get("operation")).thenReturn(BuildOperationMetadata.getDefaultInstance());
         Lake lake = Lake.newBuilder().setName("lakes/lake").build();
