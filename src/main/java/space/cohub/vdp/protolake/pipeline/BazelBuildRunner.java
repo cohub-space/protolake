@@ -534,11 +534,11 @@ public class BazelBuildRunner {
     private static final Pattern ERROR_PREFIX = Pattern.compile("(?:\\(\\d{2}:\\d{2}:\\d{2}\\) )?ERROR: ");
     private static final Pattern COLOR = Pattern.compile("\u001b\\[[0-9;]*m");
 
-    // The four prefixes are the ones Bazel 8.5.1's ProcessPackageDirectory passes to its
-    // reportErrorAndReturn, which prints this line for a directory it skips under a recursive
-    // pattern; the fourth is FileSymlinkInfiniteExpansionException's message. No flag, exit code or
-    // structured build event identifies a skip, so the console line is its only source: a Bazel
-    // that rewords the line, or skips from a new call site, lets a skip through.
+    // Bazel 8.5.1's four ProcessPackageDirectory.reportErrorAndReturn call sites supply these
+    // prefixes, including FileSymlinkInfiniteExpansionException's message. No flag, exit code or
+    // structured build event identifies a skip, so we match Bazel's piped console with or without
+    // timestamps and colour. Reworded lines, new skip sites, cursor control (--curses=yes) or
+    // suppressed ERROR events (--ui_event_filters=-error) can let a skip through.
     private static final Pattern SKIPPED_PACKAGE = Pattern.compile(
         "(?:Failed to get information about path|Failed to load package|Failed to list directory contents"
             + "|Infinite symlink expansion), for (.+?), skipping: (.+)", Pattern.DOTALL);
@@ -581,11 +581,12 @@ public class BazelBuildRunner {
                 message.add(skipMessage);
             }
             if (exitCode != 0 && !partialExit) {
-                message.add("Fix the Bazel failure and retry. The CLI option --allow-partial-build "
-                    + "requires a partial-success marker for a non-zero exit.");
+                message.add("Fix the Bazel failure and retry. Bazel did not report partial success, "
+                    + "so the CLI option --allow-partial-build does not apply.");
             } else {
-                message.add("To accept this build result, run protolakew build or protolakew publish "
-                    + "with --allow-partial-build. The option exists only on the CLI.");
+                message.add("Fix the problem Bazel reported and run the build again. To accept this partial "
+                    + "result on the CLI, rerun the same protolakew build or protolakew publish command "
+                    + "with --allow-partial-build added. gRPC builds have no such option.");
             }
             throw new IOException(String.join("\n", message), new IOException(output));
         }
