@@ -533,7 +533,7 @@ public class BazelBuildRunner {
 
     /**
      * Extracts protobuf/gRPC versions from lake config and returns them as action_env entries.
-     * These are forwarded to Bazel actions so publish genrules can embed correct POM versions.
+     * The POM generator genrules use these versions for the protobuf and gRPC dependencies.
      */
     private Map<String, String> extractVersionActionEnvs(BuildOperationMetadata metadata) {
         Map<String, String> envs = new HashMap<>();

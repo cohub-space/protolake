@@ -529,10 +529,9 @@ if [ "$BUILD_SUCCEEDED" = true ]; then
     fi
     echo "  Resolved bazel-bin: $BAZEL_BIN"
 
-    # After publishLocal, bundle artifacts may not be materialized in bazel-bin
-    # (Bazel 9 with disk_cache can evict intermediate outputs consumed by publish
-    # genrules). Rebuild bundle targets explicitly — this is instant (fully cached)
-    # and ensures the .jar/.whl/.tgz files exist on disk for verification.
+    # After publishLocal, the bundle artifacts used by the publish targets may be
+    # absent from bazel-bin. Build the bundle targets explicitly so the checks
+    # below can inspect the .jar/.whl/.tgz files on disk.
     echo "  Materializing bundle artifacts..."
     BUNDLE_LABELS=$(run_in_docker "cd $LAKE_CONTAINER_PATH && bazel query 'kind(\".*_proto_bundle\", //...)' 2>/dev/null" 2>/dev/null | tr '\n' ' ')
     if [ -n "$BUNDLE_LABELS" ]; then
