@@ -91,15 +91,16 @@ def expected_selection(selection, forwarded):
 
 
 def expected_line(selection, forwarded):
-    """The start of the selection line the build and the aspect build log, or None for no line."""
+    """The complete INFO line from a build that passes a project-cache configuration."""
+    name = selection.split("@", 1)[0]
     if selection == "cohub-cache":
-        return "PROTOLAKE_BAZEL_CONFIG=cohub-cache: " + LINE + "cohub-cache bucket=<not compared> ("
-    if selection == "cohub-cache@" + BUCKET:
-        return "PROTOLAKE_BAZEL_CONFIG=%s: %scohub-cache bucket=%s (" % (selection, LINE, BUCKET)
-    if selection == "cohub-cache-write@" + BUCKET:
-        config = "cohub-cache" if forwarded else "cohub-cache-write"
-        return "PROTOLAKE_BAZEL_CONFIG=%s: %s%s bucket=%s (" % (selection, LINE, config, BUCKET)
-    return None
+        status = "PROTOLAKE_BAZEL_CONFIG names no bucket, so the build uses .bazelrc.cohub-cache unchecked."
+    elif selection in ("cohub-cache@" + BUCKET, "cohub-cache-write@" + BUCKET):
+        status = "The buckets in PROTOLAKE_BAZEL_CONFIG and .bazelrc.cohub-cache match."
+    else:
+        return None
+    config = "cohub-cache" if forwarded else name
+    return "INFO PROTOLAKE_BAZEL_CONFIG requested %s: %s%s. %s" % (name, LINE, config, status)
 
 
 def forwarded_phrase(forwarded):
@@ -360,12 +361,12 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
     elif reports:
         fail("%d no-upload report(s) with no token forwarded" % len(reports))
 
-    lines = [l for l in log_lines if LINE in l]
+    lines = [l for l in log_lines if LINE in l or l.startswith("INFO PROTOLAKE_BAZEL_CONFIG")]
     line = expected_line(selection, bool(forwarded))
     if line is None and lines:
         fail("%d selection line(s) for a selection that passes no project cache" % len(lines))
-    if line is not None and (len(lines) != 2 or not all(line in l for l in lines)):
-        fail("selection lines %d, expected 2 starting '%s'" % (len(lines), line))
+    if line is not None and lines != [line, line]:
+        fail("selection lines %d, expected two copies of '%s'" % (len(lines), line))
     if selection == "cohub-cache-write@" + BUCKET and forwarded and not any(DOWNGRADE in l for l in log_lines):
         fail("no warning that the write selection passed the read configuration")
     if selection == "cohub-cache-write" and not any(OMISSION in l for l in log_lines):
@@ -506,6 +507,8 @@ class Run:
         args += self.mounts(pass_dir)
         args += ["-e", "RF6_RUN=" + self.run_id, "-e", "RF6_PASS=" + spec["id"], "-e", "RF6_MODE=" + spec["mode"],
                  "-e", "RF6_VARIANT=" + spec["variant"]]
+        # Keep the level and message boundaries explicit so a partial selection line cannot pass.
+        args += ["-e", "QUARKUS_LOG_CONSOLE_FORMAT=%p %s%e%n"]
         if spec["selection"] != "none":
             args += ["-e", "PROTOLAKE_BAZEL_CONFIG=" + spec["selection"]]
         for variable in forwarded:

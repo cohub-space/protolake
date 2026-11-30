@@ -166,9 +166,9 @@ REPORT = ("WARN " + run_case5.REPORT + "run: REGISTRY_TOKEN is forwarded to Baze
           " passes it with --action_env), so ProtoLake passes " + NO_UPLOAD + " last.")
 
 
-def bep_events(upload):
+def bep_events(upload, address):
     command_line = {"optionList": {"option": [
-        {"optionName": "remote_cache", "optionValue": run_case5.ADDRESS["default"]},
+        {"optionName": "remote_cache", "optionValue": address},
         {"optionName": "remote_upload_local_results", "optionValue": "1" if upload else "0"}]}}
     return [
         {"id": {"structuredCommandLine": {"commandLineLabel": "canonical"}},
@@ -183,7 +183,7 @@ def row(invocation, method, status, count=1):
             "status": status, "count": count}
 
 
-def run_pass(scratch, pid, state, invocations, log_lines, stray=()):
+def run_pass(scratch, pid, state, invocations, log_lines, stray=(), selection="none"):
     """check_pass's failures over a pass whose shim captured `invocations`: (argv, via or None,
     the upload setting its build events show, the recorder's extra (method, status) rows).
     `stray` are recorder rows beside the ones of those invocations."""
@@ -199,10 +199,16 @@ def run_pass(scratch, pid, state, invocations, log_lines, stray=()):
             continue
         ordinal += 1
         (pass_dir / ("inv-%d.ordinal" % seq)).write_text("%d\n" % ordinal)
-        (pass_dir / ("inv-%d.bep.json" % seq)).write_text("".join(json.dumps(e) + "\n" for e in bep_events(upload)))
+        project = any(a.startswith("--config=cohub-cache") for a in argv)
+        address = run_case5.ADDRESS["project" if project else "default"]
+        events = bep_events(upload, address)
+        (pass_dir / ("inv-%d.bep.json" % seq)).write_text("".join(json.dumps(e) + "\n" for e in events))
         for method, status in [("GET", "200"), ("GET", "404")] + extra:
-            counts.append(row("%s.%d" % (pid, ordinal), method, status))
-    spec = {"id": pid, "role": "crossing", "selection": "none", "state": state, "variant": "control"}
+            request = row("%s.%d" % (pid, ordinal), method, status)
+            if project:
+                request.update(scheme="https", prefix=run_case5.BUCKET)
+            counts.append(request)
+    spec = {"id": pid, "role": "crossing", "selection": selection, "state": state, "variant": "control"}
     return run_case5.check_pass(spec, pass_dir, 0, counts, log_lines)[1]
 
 
@@ -258,6 +264,53 @@ def checks_part(scratch):
     failures = run_pass(scratch, "p10", "REGISTRY_TOKEN", own + [nested], [REPORT] * 5,
                         stray=[row("-", "PUT", "attempt")])
     check(failures == [], "an untagged request, which the run fails once at its end: %s" % failures)
+
+    # Hold both messages to their complete wording on otherwise passing captures.
+    prefix = "INFO PROTOLAKE_BAZEL_CONFIG requested "
+    matched = ". The buckets in PROTOLAKE_BAZEL_CONFIG and .bazelrc.cohub-cache match."
+    unchecked = ". PROTOLAKE_BAZEL_CONFIG names no bucket, so the build uses .bazelrc.cohub-cache unchecked."
+    read = "cohub-cache"
+    write = "cohub-cache-write"
+    selected = read + "@rf6-project"
+    good = prefix + read + ": project cache config=" + read + matched
+    old = ("INFO PROTOLAKE_BAZEL_CONFIG=cohub-cache@rf6-project: project cache config=cohub-cache bucket=rf6-project"
+           " (the bucket handed over, matched to the address in .bazelrc.cohub-cache)")
+    cases = [
+        (selected, [good, good], True),
+        (selected, [], False),
+        (selected, [good], False),
+        (selected, [good] * 3, False),
+        (selected, [old, old], False),
+        (selected, [good, good + " rf6-project"], False),
+        (selected, [old, good], False),
+        (selected, [good, good, prefix + read + ": changed message"], False),
+        (read, [prefix + read + ": project cache config=" + read + unchecked] * 2, True),
+        (write + "@rf6-project", [prefix + write + ": project cache config=" + write + matched] * 2, True),
+        ("none", [good], False),
+    ]
+    for index, (selection, logs, valid) in enumerate(cases):
+        name = selection.split("@")[0]
+        options = ["--config=" + name] if name != "none" else []
+        if "@" in selection:
+            options.append(run_case5.PIN)
+        captures = [(argv[:1] + options + argv[1:] if argv[0] == "build" else argv, via, upload, extra)
+                    for argv, via, upload, extra in stored]
+        failures = run_pass(scratch, "line%d" % index, "neither", captures, logs, selection=selection)
+        if valid:
+            check(failures == [], "selection line control %d: %s" % (index, failures))
+        else:
+            check(len(failures) == 1 and "selection line" in failures[0],
+                  "selection line control %d should fail only its line: %s" % (index, failures))
+
+    downgraded = prefix + write + ": project cache config=" + read + matched
+    protected = [(argv[:1] + ["--config=cohub-cache", run_case5.PIN] + argv[1:] if argv[0] == "build" else argv,
+                  via, upload, extra) for argv, via, upload, extra in own]
+    reports = [REPORT] * 5 + ["WARN passing cohub-cache, which only reads, if the cache checks pass."]
+    for index, actual in enumerate((downgraded, prefix + write + ": project cache config=" + write + matched)):
+        failures = run_pass(scratch, "downgrade%d" % index, "REGISTRY_TOKEN", protected, reports + [actual] * 2,
+                            selection=write + "@rf6-project")
+        check((failures == []) if index == 0 else (len(failures) == 1 and "selection lines" in failures[0]),
+              "write-to-read selection line control %d: %s" % (index, failures))
 
     # The run's last read of the recorder: every tagged row is one a pass's read returned.
     read = [row("p02.1", "GET", "200"), row("p02.1", "GET", "404"), row("-", "GET", "200")]
