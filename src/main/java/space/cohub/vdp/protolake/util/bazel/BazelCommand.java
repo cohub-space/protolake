@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Wrapper for executing Bazel commands.
@@ -135,12 +136,21 @@ public class BazelCommand {
         return ForwardedRegistryTokens.withNoUpload(given);
     }
 
+    private static void logCommand(Path workingDir, List<String> command) {
+        if (LOG.isDebugEnabled()) {
+            String trace = command.stream()
+                    .map(arg -> arg.startsWith("--remote_cache=") ? "--remote_cache=<not shown>" : arg)
+                    .collect(Collectors.joining(" "));
+            LOG.debugf("Executing: %s in %s", trace, workingDir);
+        }
+    }
+
     /**
      * Executes a command with optional output capture.
      */
     private void executeCommand(Path workingDir, List<String> command, 
                                Map<String, String> env, Consumer<String> outputConsumer) throws IOException {
-        LOG.debugf("Executing: %s in %s", String.join(" ", command), workingDir);
+        logCommand(workingDir, command);
         
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workingDir.toFile());
@@ -190,7 +200,7 @@ public class BazelCommand {
      */
     private String executeCommandWithOutput(Path workingDir, List<String> command,
                                           Map<String, String> env) throws IOException {
-        LOG.debugf("Executing: %s in %s", String.join(" ", command), workingDir);
+        logCommand(workingDir, command);
 
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workingDir.toFile());
@@ -244,7 +254,7 @@ public class BazelCommand {
      */
     private CommandResult executeCommandWithResult(Path workingDir, List<String> command,
                                                    Map<String, String> env) throws IOException {
-        LOG.debugf("Executing: %s in %s", String.join(" ", command), workingDir);
+        logCommand(workingDir, command);
 
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workingDir.toFile());

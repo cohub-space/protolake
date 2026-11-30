@@ -183,6 +183,21 @@ class BazelCommandTest {
     }
 
     @Test
+    void everyCommandTraceOmitsTheCacheAddress() throws IOException {
+        BazelCommand bazel = bazel(Map.of());
+        bazel.bazelCommand = "/usr/bin/true";
+        String address = "--remote_cache=https://storage.googleapis.com/" + MARKER;
+        List<String> lines = logged(() -> {
+            bazel.run(dir, "build", address);
+            bazel.runWithOutput(dir, "info", address);
+            bazel.runWithResult(dir, "build", address);
+        });
+        assertThat(lines).filteredOn(line -> line.contains("Executing:")).hasSize(3)
+                .allSatisfy(line -> assertThat(line).contains("--remote_cache=<not shown>"));
+        assertThat(lines).noneMatch(line -> line.contains(MARKER));
+    }
+
+    @Test
     void everyWayOfRunningBazel_passesTheGuardedArguments() throws IOException {
         Path record = dir.resolve("args.txt");
         Path script = dir.resolve("bazel.sh");

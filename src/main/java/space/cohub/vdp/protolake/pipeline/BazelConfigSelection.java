@@ -18,7 +18,7 @@ import space.cohub.vdp.protolake.util.bazel.ForwardedRegistryTokens;
 /**
  * Turns {@code PROTOLAKE_BAZEL_CONFIG} into the Bazel options a lake's build passes, the
  * warnings that say what was left out and why, and, when a project-cache configuration is
- * passed, the one line that names it and the bucket it was matched to ({@link #selectionLine}).
+ * passed, the line that records the bucket comparison without either value ({@link #selectionLine}).
  *
  * <p>The value names one configuration. {@code remote} and {@code local} pass as they always
  * have. {@code ci} passes only when lake.yaml configures a remote cache, since only then does
@@ -89,10 +89,8 @@ final class BazelConfigSelection {
 
     /**
      * The options to pass to Bazel, the warnings to show, and the selection line a build logs when
-     * the options pass a project-cache configuration (null otherwise). Of the selection's value
-     * they hold an allowed configuration's name and, after a project-cache name, a bucket name;
-     * an unknown value and anything else after the {@code @} are never copied. They hold no
-     * registry token's value, and of the rendered file's address only a bucket name.
+     * the options pass a project-cache configuration (null otherwise). A matched bucket's address
+     * goes to Bazel. The warnings and selection line describe the two sources without their bucket values.
      */
     record Result(List<String> options, List<String> warnings, String line) {
 
@@ -147,18 +145,16 @@ final class BazelConfigSelection {
     private static Result selectProjectCache(String name, String bucket, Path lakeRoot,
                                              Map<String, String> environment) {
         List<String> warnings = new ArrayList<>();
-        String selection = bucket == null ? name : name + "@" + describeBucket(bucket);
-        String prefix = VARIABLE + "=" + selection + ": building without the project's Bazel cache: ";
+        String requested = VARIABLE + " requested " + name;
+        String prefix = requested + ": building without the project's Bazel cache: ";
         FileRead cacheFile = FileRead.of(lakeRoot.resolve(PROJECT_CACHE_FILE));
-        Address fileAddress = cacheFile.content() == null ? null : Address.of(cacheFile.content());
+        BucketCheck check = compareBucket(name, bucket, cacheFile);
 
         // RF8, protective: the write configuration is passed only in a selection that names the
         // bucket the project's grants stand on, so no CI job writes a bucket it was not handed.
         if (WRITE.equals(name) && bucket == null) {
-            return warn(prefix + WRITE + " is passed only in a selection that names a bucket, and this one names"
-                    + " none (" + PROJECT_CACHE_FILE + " " + describeFile(cacheFile, fileAddress) + ")."
-                    + " Select " + WRITE + "@<bucket> with the bucket the repository's BAZEL_CACHE_BUCKET"
-                    + " variable holds.");
+            return warn(prefix + WRITE + " is passed only in a selection that names a bucket. "
+                    + check.status() + " " + check.remedy());
         }
 
         String config = name;
@@ -170,68 +166,69 @@ final class BazelConfigSelection {
             // named; its value never is.
             if (!tokens.isEmpty()) {
                 config = READ;
-                warnings.add(VARIABLE + "=" + selection + ": " + String.join(" and ", tokens)
+                warnings.add(requested + ": " + String.join(" and ", tokens)
                         + (tokens.size() == 1 ? " is" : " are") + " set, and a lake's .bazelrc forwards"
                         + (tokens.size() == 1 ? " it" : " them") + " to every Bazel action (--action_env),"
                         + " so entries written now could hold " + (tokens.size() == 1 ? "it" : "them")
-                        + ": passing " + READ + ", which only reads, instead. A job that writes the cache"
-                        + " sets no registry token.");
+                        + ": passing " + READ + ", which only reads, if the cache checks pass. "
+                        + check.status() + " A job that writes the cache sets no registry token.");
             }
         }
 
-        String handedOver = bucket == null ? null
-                : " The bucket handed over is " + describeBucket(bucket) + "; " + PROJECT_CACHE_FILE + " "
-                + describeFile(cacheFile, fileAddress) + ".";
-
         String undefined = undefinedCause(config, cacheFile, FileRead.of(lakeRoot.resolve(".bazelrc")));
         if (undefined != null) {
-            warnings.add(prefix + "the lake does not define " + config + ": " + undefined
-                    + (handedOver == null ? "" : handedOver));
+            warnings.add(prefix + "the lake does not define " + config + ": " + undefined + " " + check.status());
             return new Result(List.of(), warnings);
         }
         if (bucket == null) {
             // A developer's selection names no bucket, so nothing is compared for it.
-            return new Result(List.of("--config=" + config), warnings, selectionLine(selection, config, null));
+            return new Result(List.of("--config=" + config), warnings, selectionLine(name, config,
+                    VARIABLE + " names no bucket, so the build uses " + PROJECT_CACHE_FILE + " unchecked."));
         }
 
-        // RF8, protective: a selection that names a bucket is passed only when the rendered
-        // file's one address names that bucket. An empty name, an address that cannot be read
-        // and two names that differ are all a mismatch, so the build goes on without the cache.
-        String mismatch = null;
-        if (!isBucketName(bucket)) {
-            mismatch = "the bucket it names is " + (bucket.isEmpty() ? "empty" : "not a bucket name") + "."
-                    + handedOver + " Select " + name + "@<bucket> with the bucket the repository's"
-                    + " BAZEL_CACHE_BUCKET variable holds.";
-        } else if (fileAddress.bucket() == null) {
-            mismatch = "the lake's rendered file names no bucket the runner can read." + handedOver
-                    + " Render the lake again with the cohub engine's Generate and merge it.";
-        } else if (!bucket.equals(fileAddress.bucket())) {
-            mismatch = "the bucket it names is not the one the lake's rendered file names." + handedOver
-                    + " They agree once both base-deploy's apply and the lake's merge of the project's cache"
-                    + " entry have landed.";
-        }
-        if (mismatch != null) {
-            warnings.add(prefix + mismatch);
+        if (check.remedy() != null) {
+            warnings.add(prefix + check.status() + " " + check.remedy());
             return new Result(List.of(), warnings);
         }
         return new Result(List.of("--config=" + config, "--remote_cache=" + GCS_ADDRESS_PREFIX + bucket),
-                warnings, selectionLine(selection, config, bucket));
+                warnings, selectionLine(name, config, check.status()));
     }
 
     /**
-     * The line a build logs when it passes a project-cache configuration: the selection as handed
-     * over, then {@code project cache config=<name> bucket=<bucket> (}, where the name is the one
-     * passed (after the write-to-read change) and the bucket the one matched to the rendered
-     * file's address, or {@code <not compared>} for a selection that names none. Its form is kept
-     * stable for a log search; it holds no token, credential, address or header.
+     * The stable log line names the requested and effective configurations, then says whether the
+     * selection matched the rendered file or the build uses that file unchecked.
      */
-    static String selectionLine(String selection, String config, String matchedBucket) {
-        return VARIABLE + "=" + selection + ": project cache config=" + config + " bucket="
-                + (matchedBucket == null
-                        ? "<not compared> (the selection names no bucket, so the build reads the bucket "
-                                + PROJECT_CACHE_FILE + " names, unchecked)"
-                        : matchedBucket + " (the bucket handed over, matched to the address in "
-                                + PROJECT_CACHE_FILE + ")");
+    private static String selectionLine(String name, String config, String status) {
+        return VARIABLE + " requested " + name + ": project cache config=" + config + ". " + status;
+    }
+
+    /** A comparison safe to log, with a remedy unless the named buckets match. */
+    private record BucketCheck(String status, String remedy) {
+    }
+
+    private static BucketCheck compareBucket(String name, String bucket, FileRead file) {
+        Address address = file.content() == null ? null : Address.of(file.content());
+        if (bucket == null || !isBucketName(bucket)) {
+            String problem;
+            if (bucket == null) {
+                problem = "names no bucket";
+            } else {
+                problem = bucket.isEmpty() ? "has an empty bucket after @"
+                        : "has a value after @ that is not a bucket name";
+            }
+            return new BucketCheck(VARIABLE + " " + problem + ". " + describeFile(file, address),
+                    "Select " + name + "@<bucket> with the bucket the repository's BAZEL_CACHE_BUCKET variable holds.");
+        }
+        if (address == null || address.bucket() == null) {
+            return new BucketCheck(VARIABLE + " names a bucket. " + describeFile(file, address),
+                    "Render the lake again with the cohub engine's Generate and merge it.");
+        }
+        String sources = "The buckets in " + VARIABLE + " and " + PROJECT_CACHE_FILE;
+        if (!bucket.equals(address.bucket())) {
+            return new BucketCheck(sources + " differ.", "They agree once both base-deploy's apply and the lake's"
+                    + " merge of the project's cache entry have landed.");
+        }
+        return new BucketCheck(sources + " match.", null);
     }
 
     /** Why the lake does not define {@code config}, or null when it does. */
@@ -258,19 +255,12 @@ final class BazelConfigSelection {
     }
 
     private static String describeFile(FileRead file, Address address) {
-        if (file.content() == null) {
-            return file.unread();
+        if (address == null) {
+            return PROJECT_CACHE_FILE + " " + file.unread() + ".";
         }
-        return address.bucket() != null ? "names " + address.bucket()
-                : "names no bucket the runner can read: " + address.unread();
-    }
-
-    /** The bucket as handed over when it is a bucket name; otherwise what it is instead, never the value. */
-    private static String describeBucket(String bucket) {
-        if (bucket.isEmpty()) {
-            return "<empty>";
-        }
-        return isBucketName(bucket) ? bucket : "<not a bucket name>";
+        return address.bucket() == null
+                ? PROJECT_CACHE_FILE + " names no bucket the runner can read: " + address.unread() + "."
+                : PROJECT_CACHE_FILE + " names a bucket.";
     }
 
     static boolean isBucketName(String bucket) {

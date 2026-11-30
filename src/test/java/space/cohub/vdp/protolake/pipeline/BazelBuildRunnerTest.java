@@ -21,6 +21,12 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.READ;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.WRITE;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelectionTest.DIFFER;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelectionTest.MATCH;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelectionTest.UNCHECKED;
+import static space.cohub.vdp.protolake.pipeline.BazelConfigSelectionTest.line;
 
 /**
  * Maven publish-target selection by mode: local installs run the {@code _local}
@@ -193,8 +199,9 @@ class BazelBuildRunnerTest {
 
             assertThat(bazel.commands.get(0)).as(selection).noneMatch(arg -> arg.startsWith("--config")
                     || arg.startsWith("--remote_cache"));
+            String source = selection.equals("ci") ? "PROTOLAKE_BAZEL_CONFIG=ci" : "PROTOLAKE_BAZEL_CONFIG requested " + WRITE;
             assertThat(lines).as(selection).anyMatch(line -> line.startsWith("WARN")
-                    && line.contains("PROTOLAKE_BAZEL_CONFIG=" + selection + ": building without"));
+                    && line.contains(source + ": building without"));
         }
     }
 
@@ -343,21 +350,16 @@ class BazelBuildRunnerTest {
     @Test
     void theSelectionLine_isLoggedByEachBuild_andNotByInfo_forEachPassedForm() throws IOException {
         Map<String, String> forms = new java.util.LinkedHashMap<>();
-        forms.put("cohub-cache@b-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache@b-cache: project cache config=cohub-cache"
-                + " bucket=b-cache (the bucket handed over, matched to the address in .bazelrc.cohub-cache)");
-        forms.put("cohub-cache-write@b-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache-write@b-cache: project cache"
-                + " config=cohub-cache-write bucket=b-cache (the bucket handed over, matched to the address in"
-                + " .bazelrc.cohub-cache)");
-        forms.put("cohub-cache", "PROTOLAKE_BAZEL_CONFIG=cohub-cache: project cache config=cohub-cache"
-                + " bucket=<not compared> (the selection names no bucket, so the build reads the bucket"
-                + " .bazelrc.cohub-cache names, unchecked)");
+        forms.put("cohub-cache@b-cache", line(READ, READ, MATCH));
+        forms.put("cohub-cache-write@b-cache", line(WRITE, WRITE, MATCH));
+        forms.put("cohub-cache", line(READ, READ, UNCHECKED));
         for (Map.Entry<String, String> form : forms.entrySet()) {
             RecordingBazel bazel = new RecordingBazel();
             BazelBuildRunner runner = runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", form.getKey()));
             List<String> lines = publishAll(runner, bazel, definedLake());
             // One from the build and one from the aspect build; info, the query and the runs pass no selection.
             assertThat(selectionLines(lines)).as(form.getKey()).hasSize(2)
-                    .allSatisfy(line -> assertThat(line).startsWith("INFO").contains(form.getValue()));
+                    .allSatisfy(line -> assertThat(line).isEqualTo("INFO " + form.getValue()));
         }
 
         // The write selection with a token forwarded: the line names the configuration actually passed.
@@ -366,8 +368,7 @@ class BazelBuildRunnerTest {
                 "NPM_REGISTRY_TOKEN", MARKER));
         List<String> lines = publishAll(runner, bazel, definedLake());
         assertThat(selectionLines(lines)).hasSize(2).allSatisfy(line -> assertThat(line)
-                .contains("PROTOLAKE_BAZEL_CONFIG=cohub-cache-write@b-cache: project cache config=cohub-cache"
-                        + " bucket=b-cache (").doesNotContain(MARKER));
+                .isEqualTo("INFO " + line(WRITE, READ, MATCH)).doesNotContain(MARKER));
     }
 
     @Test
@@ -461,9 +462,113 @@ class BazelBuildRunnerTest {
             RecordingBazel bazel = new RecordingBazel();
             List<String> lines = publishAll(runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", selection)), bazel,
                     lake(bucket));
-            assertThat(selectionLines(lines)).as(selection).hasSize(2).allSatisfy(line -> assertThat(line)
-                    .contains(LINE + selection.substring(0, selection.indexOf('@')) + " bucket=" + bucket + " ("));
+            String name = selection.substring(0, selection.indexOf('@'));
+            assertThat(selectionLines(lines)).as(selection).containsExactly(
+                    "INFO " + line(name, name, MATCH), "INFO " + line(name, name, MATCH));
         }
+    }
+
+    private static final String TYPED_BUCKET = "marker-51b7-selection";
+    private static final String FILE_BUCKET = "marker-93ac-render";
+    private static final String OMIT_READ =
+            "PROTOLAKE_BAZEL_CONFIG requested cohub-cache: building without the project's Bazel cache: ";
+    private static final String OMIT_WRITE =
+            "PROTOLAKE_BAZEL_CONFIG requested cohub-cache-write: building without the project's Bazel cache: ";
+    private static final String SELECT_WRITE =
+            " Select cohub-cache-write@<bucket> with the bucket the repository's BAZEL_CACHE_BUCKET variable holds.";
+    private static final String MERGE =
+            " They agree once both base-deploy's apply and the lake's merge of the project's cache entry have landed.";
+    private static final String GENERATE = " Render the lake again with the cohub engine's Generate and merge it.";
+
+    /** Check the exact messages returned by the selector and emitted by a build. */
+    private void assertMessages(Path lake, String selection, Map<String, String> tokens, String success,
+                                String... warnings) throws IOException {
+        Map<String, String> env = environment(selection, tokens);
+        BazelConfigSelection.Result result = BazelConfigSelection.select(selection, lake, env);
+        assertThat(result.warnings()).containsExactly(warnings);
+        assertThat(result.line()).isEqualTo(success);
+
+        BazelBuildRunner runner = runner(new RecordingBazel(), env);
+        List<String> lines = logged(() -> runner.buildTarget(lake, ".", BuildOperationMetadata.getDefaultInstance()));
+        assertThat(lines).noneMatch(log -> log.contains(TYPED_BUCKET) || log.contains(FILE_BUCKET) || log.contains(MARKER));
+        assertThat(lines.stream().filter(log -> log.startsWith("WARN") && !log.contains(REPORT))
+                .map(log -> log.substring(log.indexOf(' ') + 1)).toList()).containsExactly(warnings);
+        assertThat(selectionLines(lines)).isEqualTo(success == null ? List.of() : List.of("INFO " + success));
+    }
+
+    @Test
+    void bucketComparisonsAndTokenDowngradesLogOnlyTheSourcesAndTheirStatus() throws IOException {
+        Path lake = lake(FILE_BUCKET);
+        String bareWrite = OMIT_WRITE + "cohub-cache-write is passed only in a selection that names a bucket. ";
+        assertMessages(lake, READ, Map.of(), line(READ, READ, UNCHECKED));
+        assertMessages(lake, WRITE, Map.of(), null, bareWrite + BazelConfigSelectionTest.MISSING + SELECT_WRITE);
+        assertMessages(lake, WRITE + "@", Map.of(), null, OMIT_WRITE + BazelConfigSelectionTest.EMPTY + SELECT_WRITE);
+        assertMessages(lake, WRITE + "@" + TYPED_BUCKET + "/", Map.of(), null,
+                OMIT_WRITE + BazelConfigSelectionTest.INVALID + " .bazelrc.cohub-cache names a bucket." + SELECT_WRITE);
+        assertMessages(lake, READ + "@" + TYPED_BUCKET, Map.of(), null, OMIT_READ + DIFFER + MERGE);
+        assertMessages(lake, WRITE + "@" + FILE_BUCKET, Map.of(), line(WRITE, WRITE, MATCH));
+        String downgrade = "PROTOLAKE_BAZEL_CONFIG requested cohub-cache-write: REGISTRY_TOKEN is set, and a lake's .bazelrc"
+                + " forwards it to every Bazel action (--action_env), so entries written now could hold it:"
+                + " passing cohub-cache, which only reads, if the cache checks pass. ";
+        String noToken = " A job that writes the cache sets no registry token.";
+        assertMessages(lake, WRITE + "@" + FILE_BUCKET, Map.of("REGISTRY_TOKEN", MARKER), line(WRITE, READ, MATCH),
+                downgrade + MATCH + noToken);
+        assertMessages(lake, WRITE + "@" + FILE_BUCKET, Map.of("NPM_REGISTRY_TOKEN", MARKER), line(WRITE, READ, MATCH),
+                downgrade.replace("REGISTRY_TOKEN", "NPM_REGISTRY_TOKEN") + MATCH + noToken);
+        assertMessages(lake, WRITE + "@" + TYPED_BUCKET, Map.of("REGISTRY_TOKEN", MARKER), null,
+                downgrade + DIFFER + noToken, OMIT_WRITE + DIFFER + MERGE);
+        assertMessages(lake, WRITE + "@" + FILE_BUCKET, Map.of("REGISTRY_TOKEN", MARKER, "NPM_REGISTRY_TOKEN", MARKER),
+                line(WRITE, READ, MATCH), "PROTOLAKE_BAZEL_CONFIG requested cohub-cache-write: REGISTRY_TOKEN and"
+                        + " NPM_REGISTRY_TOKEN are set, and a lake's .bazelrc forwards them to every Bazel action (--action_env),"
+                        + " so entries written now could hold them: passing cohub-cache, which only reads, if the cache checks pass. "
+                        + MATCH + noToken);
+    }
+
+    @Test
+    void undefinedConfigurationsAndUnreadableAddressesLogTheCauseAndRemedy() throws IOException {
+        Path lake = lake(FILE_BUCKET);
+        Path rc = lake.resolve(".bazelrc");
+        Path file = lake.resolve(".bazelrc.cohub-cache");
+        String selection = READ + "@" + TYPED_BUCKET;
+        String undefined = OMIT_READ + "the lake does not define cohub-cache: ";
+        Files.writeString(rc, "");
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc does not import .bazelrc.cohub-cache."
+                + " Add the line `try-import %workspace%/.bazelrc.cohub-cache` to .bazelrc. " + DIFFER);
+        Files.delete(rc);
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc is not in the lake."
+                + " Restore it with the line `try-import %workspace%/.bazelrc.cohub-cache`. " + DIFFER);
+        Files.createDirectory(rc);
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc is not a regular file."
+                + " Restore it with the line `try-import %workspace%/.bazelrc.cohub-cache`. " + DIFFER);
+        Files.delete(rc);
+        Files.writeString(rc, BazelConfigSelectionTest.BAZELRC);
+
+        String addressProblem = "PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache names no bucket the runner can read: ";
+        String noAddress = addressProblem + "it holds no --remote_cache address.";
+        Files.writeString(file, "");
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc.cohub-cache defines no cohub-cache configuration."
+                + GENERATE + " " + noAddress);
+        Files.writeString(file, "build:cohub-cache --google_default_credentials\n");
+        assertMessages(lake, selection, Map.of(), null, OMIT_READ + noAddress + GENERATE);
+        Files.writeString(file, BazelConfigSelectionTest.rendered(FILE_BUCKET).repeat(2));
+        assertMessages(lake, selection, Map.of(), null,
+                OMIT_READ + addressProblem + "it holds 2 --remote_cache addresses." + GENERATE);
+        Files.writeString(file, BazelConfigSelectionTest.rendered(FILE_BUCKET + "/path"));
+        assertMessages(lake, selection, Map.of(), null, OMIT_READ + addressProblem
+                + "its address is not the line build:cohub-cache --remote_cache=https://storage.googleapis.com/<bucket>." + GENERATE);
+        Files.delete(file);
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc.cohub-cache is not in the lake."
+                + " The cohub engine renders it while the project's Bazel cache entry names a bucket:"
+                + " merge the lake's render of that entry, or leave PROTOLAKE_BAZEL_CONFIG unset. " + BazelConfigSelectionTest.ABSENT);
+        Files.write(file, new byte[] {(byte) 0xc3, 0x28});
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc.cohub-cache cannot be read (MalformedInputException)."
+                + " Replace it with the file the cohub engine renders: run its Generate and merge it."
+                + " PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache cannot be read (MalformedInputException).");
+        Files.delete(file);
+        Files.createDirectory(file);
+        assertMessages(lake, selection, Map.of(), null, undefined + ".bazelrc.cohub-cache is not a regular file."
+                + " Replace it with the file the cohub engine renders: run its Generate and merge it."
+                + " PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache is not a regular file.");
     }
 
     private static final String MAVEN = "//cohub/vdp:publish_vdp_to_maven";

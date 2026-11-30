@@ -68,13 +68,16 @@ class BazelConfigSelectionTest {
 
     // --- (2) the two names, each naming the file's bucket; the read name alone ---
 
-    /** The selection line for a passed configuration and the bucket it was matched to (null: none compared). */
-    static String line(String selection, String config, String bucket) {
-        return "PROTOLAKE_BAZEL_CONFIG=" + selection + ": project cache config=" + config + " bucket="
-                + (bucket == null
-                        ? "<not compared> (the selection names no bucket, so the build reads the bucket"
-                                + " .bazelrc.cohub-cache names, unchecked)"
-                        : bucket + " (the bucket handed over, matched to the address in .bazelrc.cohub-cache)");
+    static final String MATCH = "The buckets in PROTOLAKE_BAZEL_CONFIG and .bazelrc.cohub-cache match.";
+    static final String DIFFER = "The buckets in PROTOLAKE_BAZEL_CONFIG and .bazelrc.cohub-cache differ.";
+    static final String UNCHECKED = "PROTOLAKE_BAZEL_CONFIG names no bucket, so the build uses .bazelrc.cohub-cache unchecked.";
+    static final String ABSENT = "PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache is not in the lake.";
+    static final String EMPTY = "PROTOLAKE_BAZEL_CONFIG has an empty bucket after @. .bazelrc.cohub-cache names a bucket.";
+    static final String INVALID = "PROTOLAKE_BAZEL_CONFIG has a value after @ that is not a bucket name.";
+    static final String MISSING = "PROTOLAKE_BAZEL_CONFIG names no bucket. .bazelrc.cohub-cache names a bucket.";
+
+    static String line(String requested, String config, String comparison) {
+        return "PROTOLAKE_BAZEL_CONFIG requested " + requested + ": project cache config=" + config + ". " + comparison;
     }
 
     @Test
@@ -84,8 +87,7 @@ class BazelConfigSelectionTest {
             BazelConfigSelection.Result result = select(name + "@cohub-487604-bazel-cache", lake);
             assertThat(result.options()).as(name).isEqualTo(passed(name, "cohub-487604-bazel-cache"));
             assertThat(result.warnings()).as(name).isEmpty();
-            assertThat(result.line()).as(name).isEqualTo(line(name + "@cohub-487604-bazel-cache", name,
-                    "cohub-487604-bazel-cache"));
+            assertThat(result.line()).as(name).isEqualTo(line(name, name, MATCH));
         }
     }
 
@@ -94,14 +96,14 @@ class BazelConfigSelectionTest {
         BazelConfigSelection.Result result = select(READ, lake("whatever-the-file-names"));
         assertThat(result.options()).containsExactly("--config=cohub-cache");
         assertThat(result.warnings()).isEmpty();
-        assertThat(result.line()).isEqualTo(line(READ, READ, null));
+        assertThat(result.line()).isEqualTo(line(READ, READ, UNCHECKED));
 
         // Nothing is compared, so a developer's own file with an address of another form passes too,
         // and its line names no bucket and no address.
         Path own = lake(null);
         Files.writeString(own.resolve(".bazelrc.cohub-cache"), "build:cohub-cache --remote_cache=grpcs://cache.example.com\n");
         assertThat(select(READ, own)).isEqualTo(new BazelConfigSelection.Result(List.of("--config=cohub-cache"), List.of(),
-                line(READ, READ, null)));
+                line(READ, READ, UNCHECKED)));
         assertThat(select(READ, own).line()).doesNotContain("cache.example.com");
     }
 
@@ -192,7 +194,7 @@ class BazelConfigSelectionTest {
         assertThat(result.options()).isEmpty();
         String warning = result.warnings().get(0);
         assertThat(warning).contains("the lake does not define cohub-cache-write: .bazelrc does not import"
-                + " .bazelrc.cohub-cache").contains("The bucket handed over is b-cache");
+                + " .bazelrc.cohub-cache").contains(MATCH);
 
         Matcher line = Pattern.compile("`([^`]+)`").matcher(warning);
         assertThat(line.find()).isTrue();
@@ -293,7 +295,7 @@ class BazelConfigSelectionTest {
                     .contains(token + " is set").contains("passing cohub-cache, which only reads")
                     .contains("A job that writes the cache sets no registry token");
             // The line names the configuration actually passed, still for the file's bucket.
-            assertThat(result.line()).as(token).isEqualTo(line(WRITE + "@b-cache", READ, "b-cache"));
+            assertThat(result.line()).as(token).isEqualTo(line(WRITE, READ, MATCH));
             assertThat(String.join("\n", result.options()) + String.join("\n", result.warnings()) + result.line())
                     .doesNotContain(MARKER);
         }
@@ -301,7 +303,7 @@ class BazelConfigSelectionTest {
         BazelConfigSelection.Result remedy = BazelConfigSelection.select(WRITE + "@b-cache", lake, Map.of("MAVEN_REPO", "x"));
         assertThat(remedy.options()).isEqualTo(passed(WRITE, "b-cache"));
         assertThat(remedy.warnings()).isEmpty();
-        assertThat(remedy.line()).isEqualTo(line(WRITE + "@b-cache", WRITE, "b-cache"));
+        assertThat(remedy.line()).isEqualTo(line(WRITE, WRITE, MATCH));
     }
 
     @Test
@@ -330,8 +332,7 @@ class BazelConfigSelectionTest {
                 Map.of("REGISTRY_TOKEN", MARKER));
         assertThat(result.options()).isEmpty();
         assertThat(result.warnings()).hasSize(2);
-        assertThat(result.warnings().get(1)).contains("The bucket handed over is new-cache")
-                .contains(".bazelrc.cohub-cache names old-cache");
+        assertThat(result.warnings().get(1)).contains(DIFFER);
     }
 
     // --- (7) RF8: each state of the plan's use-follows-the-grant table, as the runner meets it ---
@@ -341,7 +342,7 @@ class BazelConfigSelectionTest {
         BazelConfigSelection.Result result = select(WRITE + "@b-cache", lake(null));
         assertThat(result.options()).isEmpty();
         assertThat(result.warnings()).singleElement().asString()
-                .contains("The bucket handed over is b-cache; .bazelrc.cohub-cache is not in the lake.");
+                .contains(ABSENT);
     }
 
     @Test
@@ -357,15 +358,14 @@ class BazelConfigSelectionTest {
     }
 
     @Test
-    void rf8_changedName_eitherOrder_buildsWithoutTheCache_namingBothBuckets_untilTheOtherMergeLands()
+    void rf8_changedName_eitherOrder_buildsWithoutTheCache_reportingTheDifference_untilTheOtherMergeLands()
             throws IOException {
         // The apply landed first: handed the new name, the file still names the old one.
         Path applyFirst = lake("old-cache");
         BazelConfigSelection.Result result = select(WRITE + "@new-cache", applyFirst);
         assertThat(result.options()).isEmpty();
         assertThat(result.warnings()).singleElement().asString()
-                .contains("the bucket it names is not the one the lake's rendered file names")
-                .contains("The bucket handed over is new-cache; .bazelrc.cohub-cache names old-cache.");
+                .contains(DIFFER);
         Files.writeString(applyFirst.resolve(".bazelrc.cohub-cache"), rendered("new-cache"));
         assertThat(select(WRITE + "@new-cache", applyFirst).options()).isEqualTo(passed(WRITE, "new-cache"));
 
@@ -373,14 +373,14 @@ class BazelConfigSelectionTest {
         BazelConfigSelection.Result mergeFirst = select(READ + "@old-cache", lake("new-cache"));
         assertThat(mergeFirst.options()).isEmpty();
         assertThat(mergeFirst.warnings()).singleElement().asString()
-                .contains("The bucket handed over is old-cache; .bazelrc.cohub-cache names new-cache.");
+                .contains(DIFFER);
     }
 
     @Test
     void rf8_removed_lakeMergedBeforeTheApply_buildsWithoutTheCache() throws IOException {
         BazelConfigSelection.Result result = select(READ + "@b-cache", lake(null));
         assertThat(result.options()).isEmpty();
-        assertThat(result.warnings().get(0)).contains("The bucket handed over is b-cache");
+        assertThat(result.warnings().get(0)).contains(ABSENT);
     }
 
     @Test
@@ -396,8 +396,7 @@ class BazelConfigSelectionTest {
         BazelConfigSelection.Result result = select(WRITE + "@", lake);
         assertThat(result.options()).isEmpty();
         assertThat(result.warnings()).singleElement().asString()
-                .contains("the bucket it names is empty")
-                .contains("The bucket handed over is <empty>; .bazelrc.cohub-cache names b-cache.")
+                .contains(EMPTY)
                 .contains("Select cohub-cache-write@<bucket> with the bucket the repository's BAZEL_CACHE_BUCKET");
 
         assertThat(select(WRITE + "@b-cache", lake).options()).isEqualTo(passed(WRITE, "b-cache"));
@@ -410,7 +409,7 @@ class BazelConfigSelectionTest {
         assertThat(result.options()).isEmpty();
         assertThat(result.warnings()).singleElement().asString()
                 .contains("cohub-cache-write is passed only in a selection that names a bucket")
-                .contains(".bazelrc.cohub-cache names b-cache")
+                .contains(MISSING)
                 .contains("Select cohub-cache-write@<bucket>");
         // A token set does not turn it into the read name, which would be passed unchecked.
         assertThat(BazelConfigSelection.select(WRITE, lake, Map.of("REGISTRY_TOKEN", MARKER)).options()).isEmpty();
@@ -447,8 +446,7 @@ class BazelConfigSelectionTest {
             BazelConfigSelection.Result result = select(READ + "@b-cache", lake);
             assertThat(result.options()).as(file.getKey()).isEmpty();
             assertThat(result.warnings()).as(file.getKey()).singleElement().asString()
-                    .contains("The bucket handed over is b-cache; .bazelrc.cohub-cache names no bucket the runner"
-                            + " can read")
+                    .contains("PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache names no bucket the runner can read")
                     .containsAnyOf("Render the lake again", "run its Generate");
 
             Files.writeString(lake.resolve(".bazelrc.cohub-cache"), rendered("b-cache"));
@@ -456,41 +454,28 @@ class BazelConfigSelectionTest {
         }
     }
 
-    /**
-     * One state of the plan's use-follows-the-grant table as the runner meets it: the selection a
-     * job hands over, the bucket of the lake's rendered file (null: no file; "two": an address
-     * that cannot be read), the bucket handed over as the warning shows it (null: none named),
-     * how the warning describes the file, the cause it gives, and the selection that clears it
-     * over the engine's file for its bucket.
-     */
-    record ChangedNameState(String name, String selection, String fileBucket, String handed, String file,
-                            String cause, String clearedBy) {
+    /** The rendered bucket is null for an absent file and "two" for duplicate addresses. */
+    record ChangedNameState(String name, String selection, String fileBucket, String cause, String clearedBy) {
     }
-
-    private static final String CHANGED = "the bucket it names is not the one the lake's rendered file names.";
 
     @Test
     void rf8_eachChangedNameState_passesNoConfigurationAndNoLine_andAFileForItsBucketPassesItWithItsLine()
             throws IOException {
         List<ChangedNameState> states = List.of(
-                new ChangedNameState("changed name, the apply first", WRITE + "@new-cache", "old-cache", "new-cache",
-                        "names old-cache", CHANGED, WRITE + "@new-cache"),
-                new ChangedNameState("changed name, the merge first", READ + "@old-cache", "new-cache", "old-cache",
-                        "names new-cache", CHANGED, READ + "@old-cache"),
+                new ChangedNameState("changed name, the apply first", WRITE + "@new-cache", "old-cache",
+                        DIFFER, WRITE + "@new-cache"),
+                new ChangedNameState("changed name, the merge first", READ + "@old-cache", "new-cache",
+                        DIFFER, READ + "@old-cache"),
                 new ChangedNameState("changed name, the merge first, a writer", WRITE + "@old-cache", "new-cache",
-                        "old-cache", "names new-cache", CHANGED, WRITE + "@old-cache"),
-                new ChangedNameState("an empty bucket", WRITE + "@", "b-cache", "<empty>", "names b-cache",
-                        "the bucket it names is empty.", WRITE + "@b-cache"),
-                new ChangedNameState("the write name with no bucket", WRITE, "b-cache", null, "names b-cache",
-                        WRITE + " is passed only in a selection that names a bucket", WRITE + "@b-cache"),
-                new ChangedNameState("the file missing", READ + "@b-cache", null, "b-cache", "is not in the lake",
-                        "the lake does not define " + READ + ": .bazelrc.cohub-cache is not in the lake.",
-                        READ + "@b-cache"),
-                new ChangedNameState("the file missing, a writer", WRITE + "@b-cache", null, "b-cache",
-                        "is not in the lake", "the lake does not define ", WRITE + "@b-cache"),
-                new ChangedNameState("an address that cannot be read", READ + "@b-cache", "two", "b-cache",
-                        "names no bucket the runner can read",
-                        "the lake's rendered file names no bucket the runner can read.", READ + "@b-cache"));
+                        DIFFER, WRITE + "@old-cache"),
+                new ChangedNameState("an empty bucket", WRITE + "@", "b-cache", EMPTY, WRITE + "@b-cache"),
+                new ChangedNameState("the write name with no bucket", WRITE, "b-cache",
+                        WRITE + " is passed only in a selection that names a bucket. " + MISSING, WRITE + "@b-cache"),
+                new ChangedNameState("the file missing", READ + "@b-cache", null, ABSENT, READ + "@b-cache"),
+                new ChangedNameState("the file missing, a writer", WRITE + "@b-cache", null, ABSENT, WRITE + "@b-cache"),
+                new ChangedNameState("an address that cannot be read", READ + "@b-cache", "two",
+                        "PROTOLAKE_BAZEL_CONFIG names a bucket. .bazelrc.cohub-cache names no bucket the runner can read:"
+                                + " it holds 2 --remote_cache addresses.", READ + "@b-cache"));
         for (ChangedNameState state : states) {
             for (Map<String, String> environment : List.of(Map.<String, String>of(), Map.of("REGISTRY_TOKEN", MARKER))) {
                 String why = state.name() + " " + environment.keySet();
@@ -505,11 +490,10 @@ class BazelConfigSelectionTest {
                 String warning = result.warnings().get(result.warnings().size() - 1);
                 assertThat(warning).as(why).contains("building without the project's Bazel cache")
                         .contains(state.cause());
-                if (state.handed() == null) {
-                    assertThat(warning).as(why).contains("names none (.bazelrc.cohub-cache " + state.file() + ")");
-                } else {
-                    assertThat(warning).as(why).contains("The bucket handed over is " + state.handed()
-                            + "; .bazelrc.cohub-cache " + state.file());
+                if (state.fileBucket() == null) {
+                    String missingConfig = environment.isEmpty() && state.selection().startsWith(WRITE) ? WRITE : READ;
+                    assertThat(warning).as(why).contains("the lake does not define " + missingConfig
+                            + ": .bazelrc.cohub-cache is not in the lake.");
                 }
 
                 String bucket = state.clearedBy().substring(state.clearedBy().indexOf('@') + 1);
@@ -518,7 +502,7 @@ class BazelConfigSelectionTest {
                 BazelConfigSelection.Result cleared = BazelConfigSelection.select(state.clearedBy(), lake, environment);
                 String config = environment.isEmpty() ? name : READ;
                 assertThat(cleared.options()).as(why).isEqualTo(passed(config, bucket));
-                assertThat(cleared.line()).as(why).isEqualTo(line(state.clearedBy(), config, bucket));
+                assertThat(cleared.line()).as(why).isEqualTo(line(name, config, MATCH));
             }
         }
     }
@@ -614,8 +598,7 @@ class BazelConfigSelectionTest {
             BazelConfigSelection.Result result = select(WRITE + "@" + bucket, lake);
             assertThat(result.options()).as(bucket).isEmpty();
             assertThat(result.warnings()).as(bucket).singleElement().asString()
-                    .contains("the bucket it names is not a bucket name")
-                    .contains("The bucket handed over is <not a bucket name>; .bazelrc.cohub-cache names b-cache.")
+                    .contains(INVALID + " .bazelrc.cohub-cache names a bucket.")
                     .contains("Select cohub-cache-write@<bucket>")
                     .doesNotContain(MARKER);
         }

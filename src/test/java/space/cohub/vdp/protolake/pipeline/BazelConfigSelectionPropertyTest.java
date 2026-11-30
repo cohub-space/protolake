@@ -24,8 +24,8 @@ import static space.cohub.vdp.protolake.pipeline.BazelConfigSelection.WRITE;
  * the upper-case letters that check also admits; a name and its prefix; names that differ in one
  * character; the read and the write configuration; no registry token, either one or both, set to
  * a value or empty (the write configuration then passes as the read one, held to the same
- * bucket). A passed configuration comes with the selection line naming it and the file's bucket;
- * a configuration left out comes with none.
+ * bucket). The line names the passed configuration and the outcome of the comparison. Neither
+ * bucket source can contribute its value to that line or a warning.
  *
  * <p>And no output copies a part of a value that is no allowed selection
  * ({@code BazelConfigSelection.Result}: an unknown value and anything after the {@code @} that
@@ -139,16 +139,15 @@ class BazelConfigSelectionPropertyTest {
                 equal++;
                 assertThat(result.options()).as(why).isEqualTo(BazelConfigSelectionTest.passed(config, fileBucket));
                 assertThat(result.warnings()).as(why).hasSize(downgraded ? 1 : 0);
-                // The selection line names the configuration passed and the file's bucket, and only those.
+                // The line names the configuration passed and reports the match.
                 assertThat(result.line()).as(why)
-                        .isEqualTo(BazelConfigSelectionTest.line(name + "@" + handed, config, fileBucket));
+                        .isEqualTo(BazelConfigSelectionTest.line(name, config, BazelConfigSelectionTest.MATCH));
             } else {
                 assertThat(result.options()).as(why).isEmpty();
                 assertThat(result.line()).as(why).isNull();
                 assertThat(result.warnings()).as(why).hasSize(downgraded ? 2 : 1);
                 assertThat(result.warnings().get(result.warnings().size() - 1)).as(why)
-                        .contains("The bucket handed over is " + handed + ";")
-                        .contains(".bazelrc.cohub-cache names " + fileBucket + ".");
+                        .contains(BazelConfigSelectionTest.DIFFER);
             }
             for (String option : result.options()) {
                 if (option.startsWith("--config=")) {
@@ -279,6 +278,36 @@ class BazelConfigSelectionPropertyTest {
                 return a + "?token=" + b;
             default:
                 return a + UNSEEN.get(random.nextInt(UNSEEN.size())) + b;
+        }
+    }
+
+    @Test
+    void noCacheMessageCopiesABucketMarkerFromEitherSource() throws IOException {
+        long seed = seed();
+        Random random = new Random(seed);
+        for (int i = 0; i < CASES; i++) {
+            String typed = piece(random);
+            String rendered = piece(random);
+            String fileValue = switch (random.nextInt(5)) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> rendered + "/path";
+                case 3 -> typed;
+                default -> rendered;
+            };
+            Path lake = lake(i, fileValue == null ? null : BazelConfigSelectionTest.rendered(fileValue));
+            if (random.nextInt(4) == 0) {
+                Files.writeString(lake.resolve(".bazelrc"), "");
+            }
+            String name = random.nextBoolean() ? READ : WRITE;
+            for (String suffix : List.of("", "@", "@" + typed, "@" + typed + "/path", "@" + rendered)) {
+                BazelConfigSelection.Result result = BazelConfigSelection.select(name + suffix, lake, forwardingState(random));
+                String why = "seed " + seed + ", case " + i + ", " + name + suffix;
+                assertThat(String.join("\n", result.warnings())).as(why).doesNotContain(typed, rendered);
+                if (result.line() != null) {
+                    assertThat(result.line()).as(why).doesNotContain(typed, rendered);
+                }
+            }
         }
     }
 

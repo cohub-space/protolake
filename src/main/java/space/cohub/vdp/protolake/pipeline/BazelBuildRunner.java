@@ -560,8 +560,8 @@ public class BazelBuildRunner {
      * them share Bazel's analysis cache; {@code --action_env} is part of the
      * configuration, so a build without the main build's values would discard it.
      * An invocation that {@code builds} logs the selection line when it passes a
-     * project-cache configuration, so a job's own log shows the configuration and the
-     * bucket each of its builds used.
+     * project-cache configuration, so the job log shows the effective configuration and whether the
+     * selected bucket matched the rendered file.
      */
     private List<String> sharedOptions(Path lakeRoot, Map<String, String> actionEnvs, boolean builds) {
         List<String> args = new ArrayList<>();
