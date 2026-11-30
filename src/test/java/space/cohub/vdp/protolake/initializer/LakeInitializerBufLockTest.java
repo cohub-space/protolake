@@ -28,6 +28,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class LakeInitializerBufLockTest {
 
+    private static final String UPDATE_FAILURE = "Failed to initialize lake: Could not resolve buf.yaml's deps"
+            + " to write the first buf.lock. buf dep update failed with exit code 1: Failure: could not reach buf.build\n";
+    private static final String RETRY = " Retry lake creation after correcting the cause above, with access to"
+            + " the deps' registry (buf.build for the default deps).";
+
     @TempDir
     Path base;
 
@@ -49,15 +54,18 @@ class LakeInitializerBufLockTest {
     }
 
     @Test
-    void aFailedUpdate_failsTheCreationWithBufsOutput_andRemovesTheLake() {
+    void aFailedUpdate_failsTheCreationWithBufsOutput_andRemovesTheLake() throws IOException {
         updateFails = true;
 
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
                 .isInstanceOf(IOException.class)
-                .hasMessage("Failed to initialize lake: buf dep update failed with exit code 1:"
-                        + " Failure: could not reach buf.build");
+                .hasMessage(UPDATE_FAILURE + "The new lake directory was removed." + RETRY);
         assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
         assertThat(base.resolve("demo")).doesNotExist();
+
+        updateFails = false;
+        initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(base.resolve("demo/buf.lock")).isRegularFile();
     }
 
     @Test
@@ -66,10 +74,17 @@ class LakeInitializerBufLockTest {
         stuck = true;
 
         try {
-            assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
-                    .isInstanceOf(IOException.class)
-                    .hasMessage("Failed to initialize lake: buf dep update failed with exit code 1:"
-                            + " Failure: could not reach buf.build");
+            var failure = assertThatThrownBy(() -> initializer().initializeLake(
+                    "demo", "Demo", "", LakeConfig.getDefaultInstance(), ""));
+            Path lake = base.resolve("demo");
+            if (Files.notExists(lake)) {
+                System.out.println("Cleanup removed the read-only fixture; no files remained to report.");
+                failure.isInstanceOf(IOException.class)
+                        .hasMessage(UPDATE_FAILURE + "The new lake directory was removed." + RETRY);
+            } else {
+                failure.isInstanceOf(IOException.class).hasMessage(
+                        UPDATE_FAILURE + "Check " + lake + " for files left by this attempt." + RETRY);
+            }
             assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
         } finally {
             Path dir = base.resolve("demo/stuck");

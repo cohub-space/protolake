@@ -107,7 +107,7 @@ maven.install(
 {#if maven_lock_file}
     lock_file = "//:maven_install.json",
     fail_if_repin_required = True,
-    repin_instructions = " ./protolakew pin\nfrom the lake root, then commit the maven_install.json it writes.\n",
+    repin_instructions = " ./protolakew pin\nfrom the lake root, then commit the lock changes listed by pin.\n",
 {/if}
 )
 use_repo(maven, "maven")

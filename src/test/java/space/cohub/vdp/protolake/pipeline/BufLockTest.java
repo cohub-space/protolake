@@ -71,7 +71,6 @@ class BufLockTest {
                 Arguments.of("a repeated key", CONFIG + "deps:\n  - x/y/z\n", "buf.yaml could not be parsed (line \u2026: Duplicate field 'deps' for"),
                 Arguments.of("a repeated dep", CONFIG + "  - " + GOOGLEAPIS + "\n", null),
                 Arguments.of("another letter case", "version: v1\ndeps:\n  - buf.build/GoogleAPIs/googleapis\n", "buf.lock does not pin buf.build/GoogleAPIs/googleapis, which buf.yaml declares"),
-                Arguments.of("an NBSP in a quoted name", "version: v1\ndeps:\n  - \"" + GOOGLEAPIS + "\u00a0\"\n", "buf.lock does not pin \"" + GOOGLEAPIS + "\\u00a0\", which buf.yaml declares"),
                 Arguments.of("a U+2028 in a quoted name", "version: v1\ndeps:\n  - \"" + GOOGLEAPIS + "\u2028\"\n", "buf.lock does not pin \"" + GOOGLEAPIS + "\\u2028\", which buf.yaml declares"),
                 // SnakeYAML ends a plain scalar at U+2028, a YAML 1.1 line break.
                 Arguments.of("a U+2028 after a plain name", "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\u2028\n", null),
@@ -99,6 +98,23 @@ class BufLockTest {
         write("buf.lock", LOCK);
 
         assertCause(BufLock.check(lake), cause);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void removingTheTrailingNonBreakingSpaceFixesTheDeclaredDep(boolean quoted) throws IOException {
+        String padded = GOOGLEAPIS + "\u00a0";
+        String config = ONE_DEP.replace(GOOGLEAPIS, quoted ? "\"" + padded + "\"" : padded);
+        write("buf.yaml", config);
+        write("buf.lock", LOCK);
+
+        BufLock.Problem problem = BufLock.check(lake).orElseThrow();
+        assertThat(problem.file()).isEqualTo("buf.yaml");
+        assertThat(problem.refusal(true)).contains("deps entry 1", GOOGLEAPIS + "\\u00a0",
+                "remove the trailing non-breaking space").doesNotContain("protolakew pin");
+
+        write("buf.yaml", config.replace(padded, GOOGLEAPIS));
+        assertThat(BufLock.check(lake)).isEmpty();
     }
 
     static Stream<Arguments> locks() {

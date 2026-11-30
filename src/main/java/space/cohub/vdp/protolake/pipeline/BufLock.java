@@ -30,24 +30,32 @@ import java.util.Set;
 /**
  * A lake's buf.lock, which pins the commit each buf.yaml dep resolves to.
  * Validation builds against the lock as written and refuses, before buf
- * runs, one that does not pin every dep ({@link #check}), so buf never
- * resolves a dep unpinned; only lake creation and {@code ./protolakew pin}
- * rewrite the lock ({@link #update}).
+ * runs, a lock missing a declared module name ({@link #check}). Only lake
+ * creation and {@code ./protolakew pin} rewrite the lock ({@link #update}).
  *
  * <p>The check reads the lake root's buf.yaml, v1 or v2, whose {@code deps}
  * list module names, {@code <remote>/<owner>/<repository>}, each with an
  * optional {@code :<ref>}; and its buf.lock, v1 (each {@code deps} entry
  * names its module by {@code remote}, {@code owner} and {@code repository})
- * or v2 (by {@code name}). A dep is pinned when its module name, the part
- * before any {@code :}, equals a lock entry's. A file it cannot read as
- * buf does is refused, never passed. Its limits:
+ * or v2 (by {@code name}). The check looks for the module name before any
+ * {@code :} in the lock entries. Buf checks the module configuration and
+ * lock format when it runs. This preflight has the following limits:
  * <ul>
- *   <li>direct deps only: the transitive entries are buf dep update's to write;</li>
+ *   <li>each direct dep needs a matching lock entry, even when no proto imports it.
+ *       Buf 1.56 can build a module with unused deps and no lock. Transitive entries
+ *       are buf dep update's to write;</li>
  *   <li>a dep's {@code :<ref>} is not compared with its locked commit;</li>
- *   <li>names are compared as written, letter case included;</li>
+ *   <li>names are case-sensitive. A trailing non-breaking space in a buf.yaml dep is
+ *       refused with the edit needed to remove it;</li>
+ *   <li>module names in lock entries must be strings. For example, buf accepts an
+ *       unquoted numeric repository such as {@code 123};</li>
+ *   <li>the check compares names only. Buf rejects a v1 lock entry missing its commit,
+ *       a v1/v2 version mismatch between the two files, a repeated dep in buf.yaml,
+ *       and a buf.yaml missing its version (including an empty file). These can pass this check;</li>
  *   <li>a buf.lock of another version (buf's older v1beta1, or none) is refused as unparseable;</li>
  *   <li>a YAML alias, a merge key ({@code <<}) or a second document is refused;</li>
- *   <li>a buf.yaml with no deps, or an empty one, needs no lock;</li>
+ *   <li>a buf.yaml with no deps needs no lock for this check. Buf still reads an existing
+ *       lock and rejects malformed content;</li>
  *   <li>only the root's buf.yaml and buf.lock are read: a buf workspace
  *       (buf.work.yaml), which protolake does not render, gets
  *       {@link #WORKSPACE_WARNING}.</li>
@@ -132,8 +140,7 @@ public class BufLock {
     /**
      * Whether the lake root's buf.lock pins every dep its buf.yaml declares:
      * empty when it does, or when buf.yaml declares none; otherwise the
-     * problem. A file that cannot be read or parsed is a problem, never an
-     * empty one.
+     * problem reading the configuration or checking a required lock.
      */
     public static Optional<Problem> check(Path lake) {
         return Optional.ofNullable(inspect(lake).problem());
@@ -199,6 +206,10 @@ public class BufLock {
                 throw new FormatException("deps entry " + (i + 1) + " is " + describe(dep) + ", not a module name");
             }
             String module = dep.textValue();
+            if (module.endsWith("\u00a0")) {
+                throw new FormatException("deps entry " + (i + 1) + " is " + printable(module)
+                        + "; remove the trailing non-breaking space from the module reference");
+            }
             int ref = module.indexOf(':');
             deps.add(ref < 0 ? module : module.substring(0, ref));
         }

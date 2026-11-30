@@ -34,8 +34,8 @@ class WorkspaceInitializerMavenLockTest {
 
     private static final String LOCK_LINES = "    lock_file = \"//:maven_install.json\",\n"
             + "    fail_if_repin_required = True,\n"
-            + "    repin_instructions = \" ./protolakew pin\\nfrom the lake root, then commit the maven_install.json"
-            + " it writes.\\n\",\n";
+            + "    repin_instructions = \" ./protolakew pin\\nfrom the lake root, then commit the lock changes"
+            + " listed by pin.\\n\",\n";
 
     @TempDir
     Path tmp;

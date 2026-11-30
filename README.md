@@ -56,15 +56,15 @@ with the right mounts and env. Common commands:
 | `protolakew build --install-local` | Build + publish to local registries. |
 | `protolakew publish [--bundle PATH]` | Build + publish for one bundle (path-form, e.g. `cohub/vdp`) or the whole lake. Used by tag-driven CI. |
 | `protolakew validate` | Run buf lint / breaking checks without a build. CI gate. |
-| `protolakew pin` | Pin the lake's buf deps in `buf.lock`, resolved from their registry (buf.build for the defaults), and its Maven artifacts in `maven_install.json`, resolved from Maven Central. Commit both files. |
+| `protolakew pin` | Pin the lake's buf deps in `buf.lock`, resolved from their registry (buf.build for the defaults), and its Maven artifacts in `maven_install.json`, resolved from Maven Central. Commit the changes listed by `pin`. |
 | `protolakew create-bundle --name X` | Scaffold a new bundle under the lake. |
 | `protolakew dep show <bundle>` | Print the dependency snippet (Maven/Gradle/npm) for consumers. |
 
 Add `--pull always` for CI to ensure the latest image; `--js-target
 <path>` (repeatable) to npm-workspace-install into a frontend project.
 
-**The locks.** Run `./protolakew pin` from the lake root and commit the
-`buf.lock` and `maven_install.json` it writes. `buf.lock` pins the commit
+**The locks.** Run `./protolakew pin` from the lake root to refresh
+`buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
 each `buf.yaml` dep resolves to; `init` writes the first one. Validation
 (on `build`, `publish` and `validate`) builds against it as written and
 never updates it: when `buf.yaml` declares deps, a `buf.lock` that is
@@ -75,8 +75,8 @@ rules_jvm_external's lock, and builds check each download from the lake's
 `@maven` repository against its recorded SHA-256. Without that lock, those
 artifacts resolve without hashes and each build logs a warning.
 When the lake's Maven inputs change (a `lake.yaml` version, or a protolake
-image that moves them), the build fails and names `./protolakew pin`: run
-it again and commit the new file.
+image that moves them), the build fails and names `./protolakew pin`. Run
+it again and commit the changes it lists.
 
 ## Publishing to a remote registry
 

@@ -84,7 +84,8 @@ def check_offline_toolchain(cwd):
         refuse(f"the check timed out after {e.timeout} seconds and "
                + (f"printed {output!a}" if output else "printed nothing"))
     except (OSError, subprocess.SubprocessError) as e:
-        refuse(f"could not run the check ({str(e)!a})")
+        reason = str(e)
+        refuse(f"could not run the check ({reason!a})")
 
     if probe.returncode != 0:
         output = b"\n".join(part.rstrip(b"\r\n") for part in (probe.stdout, probe.stderr) if part)
@@ -97,7 +98,8 @@ def check_offline_toolchain(cwd):
     try:
         modules, details = read_toolchain_report(line.decode("utf-8"))
     except (ValueError, KeyError, TypeError, RecursionError) as e:
-        refuse(f"the check printed {line!a} ({str(e)!a})")
+        reason = str(e)
+        refuse(f"the check printed {line!a} ({reason!a})")
     missing = [name for name, present in (
         ("pip", modules["pip"]),
         ("setuptools", modules["setuptools"]),

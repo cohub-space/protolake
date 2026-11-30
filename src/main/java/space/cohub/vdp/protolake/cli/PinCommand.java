@@ -17,11 +17,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -31,8 +36,8 @@ import java.util.Set;
  * (BufLock#update); runs rules_jvm_external's {@code bazel run @maven//:pin}
  * with {@code REPIN=1}, which writes {@code maven_install.json} from Maven
  * Central; then renders again so MODULE.bazel pins the lake's Maven artifacts
- * to the new lock. A failure before the second render puts both locks back as
- * they were; a failed second render keeps the new ones.
+ * to the new lock. A failure before the second render reports the result of
+ * restoring each lock. A failed second render keeps the pin's changes.
  *
  * <p>A lake's maintainer runs it once to adopt the locks, and again whenever a
  * build fails on a stale or incomplete one.
@@ -72,7 +77,7 @@ public class PinCommand implements Runnable {
         Path lock;
         Path bufLockFile;
         byte[] before;
-        byte[] bufBefore;
+        BufLockState bufBefore;
         String entry = lakePath == null ? basePath : lakePath;
         try {
             Path directory = resolveLakePath();
@@ -83,7 +88,7 @@ public class PinCommand implements Runnable {
             before = readIfPresent(lock);
             bufLockFile = lock.resolveSibling(BufLock.LOCK_FILE);
             entry = bufLockFile.toString();
-            bufBefore = readIfPresent(bufLockFile);
+            bufBefore = BufLockState.read(bufLockFile);
         } catch (Exception e) {
             System.err.println("[protolake] Pin failed at " + failure(entry, e));
             System.err.println("[protolake] Nothing was changed.");
@@ -91,10 +96,10 @@ public class PinCommand implements Runnable {
         }
         Path root = lock.getParent();
         boolean keptLock = before != null && isLock(before);
-        // A buf.lock the check cannot parse is set aside for the update, so this command, validation's
-        // remedy for it, replaces it. A link stays: putting it back would write a file in its place.
-        boolean keptBufLock = bufBefore != null
-                && (BufLock.isLock(bufBefore) || Files.isSymbolicLink(bufLockFile));
+        // Leave a symlink for buf to handle. Rollback needs its original target even if buf replaces it.
+        boolean keptBufLock = bufBefore.link() != null
+                || (bufBefore.bytes() != null && BufLock.isLock(bufBefore.bytes()));
+        BufLockState bufAfter;
         Set<String> bufDeps;
         String step = "Pin failed";
         Path at = lock;
@@ -114,7 +119,7 @@ public class PinCommand implements Runnable {
             }
             workspaceInitializer.initializeWorkspace(lake);
             at = bufLockFile;
-            if (bufBefore != null && !keptBufLock) {
+            if (bufBefore.present() && !keptBufLock) {
                 System.out.println("[protolake] " + BufLock.LOCK_FILE + " cannot be parsed as a v1 or v2 lock,"
                         + " so buf dep update starts without one.");
                 Files.delete(bufLockFile);
@@ -122,6 +127,7 @@ public class PinCommand implements Runnable {
             advice = keptBufLock ? "If buf rejected the contents of " + bufLockFile
                     + ", delete that file and run ./protolakew pin to regenerate it." : null;
             bufDeps = bufLock.update(root);
+            bufAfter = BufLockState.read(bufLockFile);
             at = lock;
             advice = keptLock ? "If rules_jvm_external rejected the contents of " + lock
                     + ", delete that file and run ./protolakew pin to regenerate it." : null;
@@ -131,7 +137,7 @@ public class PinCommand implements Runnable {
         } catch (Exception e) {
             System.err.println("[protolake] " + step + " at " + failure(at.toString(), e));
             System.err.println("[protolake] " + restore(lock, before));
-            System.err.println("[protolake] " + restore(bufLockFile, bufBefore));
+            System.err.println("[protolake] " + bufBefore.restore(bufLockFile));
             System.err.println("[protolake] MODULE.bazel is rendered again by the next build."
                     + " Run ./protolakew pin again once the cause above is fixed.");
             if (advice != null) {
@@ -140,25 +146,120 @@ public class PinCommand implements Runnable {
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
 
-        // A buf.yaml with no deps needs no buf.lock, and the update read none.
-        String written = bufDeps.isEmpty() ? LOCK : LOCK + " and " + BufLock.LOCK_FILE;
+        String change = bufBefore.changeTo(bufAfter);
+        String toCommit = change == null ? LOCK : LOCK + " and " + BufLock.LOCK_FILE;
+        if (change != null) {
+            System.out.println("[protolake] " + change);
+        }
         try {
             workspaceInitializer.initializeWorkspace(lake);
         } catch (Exception e) {
+            String written = bufAfter.present() ? toCommit : LOCK;
             System.err.println("[protolake] The pin wrote " + written + ", but rendering the workspace again failed at "
                     + failure(root.toString(), e));
-            System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + written + ".");
+            System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + toCommit + ".");
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
         if (!bufDeps.isEmpty()) {
-            System.out.println("[protolake] Pinned the lake's buf deps in " + BufLock.LOCK_FILE + ", resolved from "
-                    + String.join(", ", registries(bufDeps)) + ".");
+            String resolved = change == null ? "Resolved the lake's buf deps from "
+                    : "Pinned the lake's buf deps in " + BufLock.LOCK_FILE + ", resolved from ";
+            System.out.println("[protolake] " + resolved + String.join(", ", registries(bufDeps)) + ".");
         }
         System.out.println("[protolake] Pinned the lake's Maven artifacts in " + LOCK
                 + ", resolved from Maven Central (https://repo1.maven.org/maven2).");
-        System.out.println("[protolake] Commit " + written + ". Builds then check each download from the lake's"
+        System.out.println("[protolake] Commit " + toCommit + ". Builds then check each download from the lake's"
                 + " @maven repository against its recorded SHA-256"
-                + (bufDeps.isEmpty() ? "." : ", and validate the protos against the module commits buf.lock pins."));
+                + (change == null || bufDeps.isEmpty() ? "."
+                        : ", and validate the protos against the module commits buf.lock pins."));
+    }
+
+    private record BufLockState(byte[] bytes, Path link, Integer mode, Object sharedFileKey) {
+        static BufLockState read(Path path) throws IOException {
+            Path link = Files.isSymbolicLink(path) ? Files.readSymbolicLink(path) : null;
+            BasicFileAttributes attributes;
+            try {
+                attributes = Files.readAttributes(path, BasicFileAttributes.class);
+            } catch (NoSuchFileException e) {
+                return new BufLockState(null, link, null, null);
+            }
+            if (!attributes.isRegularFile()) {
+                throw new IOException(attributes.isDirectory() ? "Is a directory"
+                        : "Expected a regular file or a link to one");
+            }
+            Map<String, Object> unix = link == null && path.getFileSystem().supportedFileAttributeViews().contains("unix")
+                    ? Files.readAttributes(path, "unix:mode,nlink", LinkOption.NOFOLLOW_LINKS) : Map.of();
+            Object sharedKey = (int) unix.getOrDefault("nlink", 1) > 1 ? attributes.fileKey() : null;
+            return new BufLockState(Files.readAllBytes(path), link, (Integer) unix.get("mode"), sharedKey);
+        }
+
+        boolean present() {
+            return bytes != null || link != null;
+        }
+
+        boolean sameEntry(BufLockState other) {
+            return Objects.equals(link, other.link) && Arrays.equals(bytes, other.bytes);
+        }
+
+        String changeTo(BufLockState after) {
+            if (link != null && after.link == null && after.present()) {
+                return "Replaced buf.lock (a link to " + link + ") with a regular file.";
+            }
+            if (sameEntry(after)) {
+                return null;
+            }
+            if (!after.present()) {
+                return "Removed buf.lock.";
+            }
+            return present() ? "Rewrote buf.lock." : "Created buf.lock.";
+        }
+
+        String restore(Path path) {
+            if (!present()) {
+                return PinCommand.restore(path, null);
+            }
+            try {
+                BufLockState current = read(path);
+                boolean separated = sharedFileKey != null && !sharedFileKey.equals(current.sharedFileKey);
+                if (sameEntry(current) && Objects.equals(mode, current.mode) && !separated) {
+                    return "buf.lock is unchanged.";
+                }
+                if (link != null) {
+                    if (!link.equals(current.link)) {
+                        Files.deleteIfExists(path);
+                        Files.createSymbolicLink(path, link);
+                    }
+                    if (!Arrays.equals(bytes, read(path).bytes)) {
+                        return "Restored buf.lock as a link to " + link + ", but its target's contents have changed.";
+                    }
+                } else {
+                    restoreRegularFile(path, current);
+                }
+                return separated ? "Restored buf.lock's contents and mode, but it no longer shares the original hard link."
+                        : "Put buf.lock back as it was before the pin.";
+            } catch (IOException e) {
+                String original = link != null ? "a link to " + link
+                        : mode == null ? "a regular file" : String.format("a regular file with mode %04o", mode & 07777);
+                return "Could not put buf.lock back as it was before the pin at " + failure(path.toString(), e)
+                        + ". Before the pin it was " + original + ".";
+            }
+        }
+
+        private void restoreRegularFile(Path path, BufLockState current) throws IOException {
+            if (current.link != null) {
+                Files.delete(path);
+            }
+            if (current.link != null || !Arrays.equals(bytes, current.bytes)) {
+                if (mode != null && (!current.present() || current.link != null)) {
+                    Files.createFile(path, PosixFilePermissions.asFileAttribute(
+                            PosixFilePermissions.fromString("rw-------")));
+                }
+                Files.write(path, bytes, LinkOption.NOFOLLOW_LINKS, StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            }
+            if (mode != null) {
+                Files.setAttribute(path, "unix:mode", mode, LinkOption.NOFOLLOW_LINKS);
+            }
+        }
     }
 
     private static byte[] readIfPresent(Path file) throws IOException {
