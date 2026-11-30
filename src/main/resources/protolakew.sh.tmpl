@@ -55,6 +55,19 @@ else
     MOUNT_TARGET="/proto-lake/${LAKE_NAME}"
 fi
 
+# Check option positions before dirname or --local-root starts a child. Skip each wrapper option's operand.
+for ((arg_index=1; arg_index <= $#; arg_index++)); do
+    case "${!arg_index}" in
+        --registry-token=*)
+            echo "ERROR: --registry-token=VALUE is unsupported. Set REGISTRY_TOKEN in the environment or use --registry-token VALUE." >&2
+            exit 1
+            ;;
+        --local-root|--maven-repo|--pypi-repo|--npm-registry-url|--registry-token|--pull|--js-target)
+            ((arg_index++))
+            ;;
+    esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 JS_TARGET_PATHS=()
 
@@ -213,22 +226,22 @@ DOCKER_ARGS+=(
     -e "PYPI_REPO=${PYPI_REPO:-/home/protolake/.cache/pip/simple}"
 )
 
-# Pass through registry credentials if set
-if [ -n "${REGISTRY_TOKEN:-}" ]; then
+# Test credential presence without writing the value to a bash -x trace.
+if [ -n "${REGISTRY_TOKEN:+set}" ]; then
     export REGISTRY_TOKEN
     DOCKER_ARGS+=(-e REGISTRY_TOKEN)
 fi
 if [ -n "${MAVEN_USER:-}" ]; then
     DOCKER_ARGS+=(-e "MAVEN_USER=${MAVEN_USER}")
 fi
-if [ -n "${MAVEN_PASSWORD:-}" ]; then
+if [ -n "${MAVEN_PASSWORD:+set}" ]; then
     export MAVEN_PASSWORD
     DOCKER_ARGS+=(-e MAVEN_PASSWORD)
 fi
 if [ -n "${NPM_REGISTRY_URL:-}" ]; then
     DOCKER_ARGS+=(-e "NPM_REGISTRY_URL=${NPM_REGISTRY_URL}")
 fi
-if [ -n "${NPM_REGISTRY_TOKEN:-}" ]; then
+if [ -n "${NPM_REGISTRY_TOKEN:+set}" ]; then
     export NPM_REGISTRY_TOKEN
     DOCKER_ARGS+=(-e NPM_REGISTRY_TOKEN)
 fi
