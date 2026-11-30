@@ -188,7 +188,8 @@ class WheelBuilderOfflineTest {
                 Arguments.of("ok", "", "the check printed nothing on stdout"),
                 Arguments.of("ok", "{}", "'modules'"),
                 Arguments.of("ok", "null", "the check printed b'null'"),
-                Arguments.of("ok", "[".repeat(1500) + "]".repeat(1500), "recursion"),
+                // CPython 3.12 can decode thousands of nested arrays before it raises RecursionError.
+                Arguments.of("ok", "[".repeat(10_000) + "]".repeat(10_000), "recursion"),
                 Arguments.of("ok", REPORT.replace(",\"setuptools\":[\"1\",\"/st\"]", ""), "setuptools"),
                 Arguments.of("ok", REPORT.replace("\"pip\":true,", ""), "pip"),
                 Arguments.of("ok", REPORT.replace("\"wheel\":false", "\"wheel\":0"), "modules.wheel must be a boolean"),
