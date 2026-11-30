@@ -1,0 +1,361 @@
+package space.cohub.vdp.protolake.pipeline;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.fasterxml.jackson.dataformat.yaml.YAMLParser;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import space.cohub.vdp.protolake.initializer.CohubApiModule;
+import space.cohub.vdp.protolake.util.buf.BufCommand;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * A lake's buf.lock, which pins the commit each buf.yaml dep resolves to.
+ * Validation builds against the lock as written and refuses, before buf
+ * runs, one that does not pin every dep ({@link #check}), so buf never
+ * resolves a dep unpinned; only lake creation and {@code ./protolakew pin}
+ * rewrite the lock ({@link #update}).
+ *
+ * <p>The check reads the lake root's buf.yaml, v1 or v2, whose {@code deps}
+ * list module names, {@code <remote>/<owner>/<repository>}, each with an
+ * optional {@code :<ref>}; and its buf.lock, v1 (each {@code deps} entry
+ * names its module by {@code remote}, {@code owner} and {@code repository})
+ * or v2 (by {@code name}). A dep is pinned when its module name, the part
+ * before any {@code :}, equals a lock entry's. A file it cannot read as
+ * buf does is refused, never passed. Its limits:
+ * <ul>
+ *   <li>direct deps only: the transitive entries are buf dep update's to write;</li>
+ *   <li>a dep's {@code :<ref>} is not compared with its locked commit;</li>
+ *   <li>names are compared as written, letter case included;</li>
+ *   <li>a buf.lock of another version (buf's older v1beta1, or none) is refused as unparseable;</li>
+ *   <li>a YAML alias, a merge key ({@code <<}) or a second document is refused;</li>
+ *   <li>a buf.yaml with no deps, or an empty one, needs no lock;</li>
+ *   <li>only the root's buf.yaml and buf.lock are read: a buf workspace
+ *       (buf.work.yaml), which protolake does not render, gets
+ *       {@link #WORKSPACE_WARNING}.</li>
+ * </ul>
+ */
+@ApplicationScoped
+public class BufLock {
+
+    public static final String LOCK_FILE = "buf.lock";
+
+    static final String CONFIG_FILE = "buf.yaml";
+
+    static final String WORKSPACE_FILE = "buf.work.yaml";
+
+    static final String WORKSPACE_WARNING = "The lake root holds " + WORKSPACE_FILE + ", a buf workspace: protolake"
+            + " checks only that the root's " + LOCK_FILE + " pins every dep in the root's " + CONFIG_FILE;
+
+    // A repeated key and a second document are refused, never read as one of their values.
+    private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
+    @Inject
+    BufCommand bufCommand;
+
+    @Inject
+    CohubApiModule cohubApiModule;
+
+    /** What the check found: the file at fault and the cause, worded for the person who reads it. */
+    public record Problem(String file, String cause) {
+
+        /**
+         * The refusal validation reports: the cause, then what protolake does
+         * and the fix. bufInLakeRoot is false for a lake that imports a
+         * provided proto it does not hold: buf cannot build that lake as it
+         * is, so the fix names only {@code ./protolakew pin}, which updates
+         * it in a copy.
+         */
+        public String refusal(boolean bufInLakeRoot) {
+            if (!LOCK_FILE.equals(file)) {
+                return cause + ". protolake reads buf.yaml's deps to check that buf.lock pins each one:"
+                        + " correct buf.yaml, then build or validate again.";
+            }
+            return cause + ". protolake builds against the lake's buf.lock as written and never updates it during"
+                    + " a build: run ./protolakew pin in the lake"
+                    + (bufInLakeRoot ? " (or buf dep update in the lake root)" : "") + " and commit buf.lock.";
+        }
+    }
+
+    /**
+     * Rewrites the lake's buf.lock with buf dep update, which resolves each
+     * buf.yaml dep, at its {@code :<ref>} or else its newest commit, from its
+     * registry (buf.build for protolake's defaults), then reads the lock back.
+     * buf dep update builds the lake, so a lake that imports a provided proto
+     * it does not hold is updated in a ProvidedProtoOverlay copy and the lock
+     * written back ({@link ProvidedProtoOverlay#copyLockBack()}).
+     *
+     * @return the module names buf.yaml declares as deps, each of which the
+     *         lock now pins; empty when it declares none
+     * @throws IOException when the update fails, or the lock it leaves does not pin every dep
+     */
+    public Set<String> update(Path lake) throws IOException {
+        List<String> provided = ProvidedProtoOverlay.neededImports(lake, CohubApiModule.IMPORT_PATHS);
+        if (provided.isEmpty()) {
+            bufCommand.depUpdate(lake);
+        } else {
+            ProvidedProtoOverlay overlay = ProvidedProtoOverlay.create(lake, cohubApiModule.path(), provided);
+            try {
+                bufCommand.depUpdate(overlay.root());
+                overlay.copyLockBack();
+            } finally {
+                ValidationRunner.closeQuietly(overlay);
+            }
+        }
+        Inspection read = inspect(lake);
+        if (read.problem() != null) {
+            throw new IOException("buf dep update exited 0, but " + read.problem().cause());
+        }
+        return read.deps();
+    }
+
+    /**
+     * Whether the lake root's buf.lock pins every dep its buf.yaml declares:
+     * empty when it does, or when buf.yaml declares none; otherwise the
+     * problem. A file that cannot be read or parsed is a problem, never an
+     * empty one.
+     */
+    public static Optional<Problem> check(Path lake) {
+        return Optional.ofNullable(inspect(lake).problem());
+    }
+
+    /** Whether content parses as a buf.lock the check reads (v1 or v2), whatever it pins. */
+    public static boolean isLock(byte[] content) {
+        try {
+            lockedModules(content);
+            return true;
+        } catch (FormatException e) {
+            return false;
+        }
+    }
+
+    /** buf.yaml's deps, and the problem when there is one (then the deps are not all known). */
+    private record Inspection(Set<String> deps, Problem problem) {}
+
+    private static Inspection inspect(Path lake) {
+        Set<String> deps;
+        try {
+            deps = declaredDeps(parse(Files.readAllBytes(lake.resolve(CONFIG_FILE))));
+        } catch (FormatException e) {
+            return refused(CONFIG_FILE, "buf.yaml could not be parsed (" + e.getMessage() + ")");
+        } catch (IOException e) {
+            return refused(CONFIG_FILE, "buf.yaml could not be read (" + e + ")");
+        }
+        if (deps.isEmpty()) {
+            return new Inspection(deps, null);
+        }
+        byte[] content;
+        try {
+            content = Files.readAllBytes(lake.resolve(LOCK_FILE));
+        } catch (NoSuchFileException e) {
+            return refused(LOCK_FILE, "buf.lock is missing, and buf.yaml declares " + names(deps));
+        } catch (IOException e) {
+            return refused(LOCK_FILE, "buf.lock could not be read (" + e + "); make it a readable file or remove it");
+        }
+        Set<String> locked;
+        try {
+            locked = lockedModules(content);
+        } catch (FormatException e) {
+            return refused(LOCK_FILE, "buf.lock could not be parsed (" + e.getMessage() + ")");
+        }
+        List<String> missing = deps.stream().filter(dep -> !locked.contains(dep)).toList();
+        if (missing.isEmpty()) {
+            return new Inspection(deps, null);
+        }
+        return refused(LOCK_FILE, "buf.lock does not pin " + names(missing) + ", which buf.yaml declares");
+    }
+
+    private static Inspection refused(String file, String cause) {
+        return new Inspection(Set.of(), new Problem(file, cause));
+    }
+
+    /** buf.yaml's deps by module name, each without its {@code :<ref>}. */
+    private static Set<String> declaredDeps(JsonNode root) throws FormatException {
+        Set<String> deps = new LinkedHashSet<>();
+        List<JsonNode> entries = list(root, "deps");
+        for (int i = 0; i < entries.size(); i++) {
+            JsonNode dep = entries.get(i);
+            if (!dep.isTextual()) {
+                throw new FormatException("deps entry " + (i + 1) + " is " + describe(dep) + ", not a module name");
+            }
+            String module = dep.textValue();
+            int ref = module.indexOf(':');
+            deps.add(ref < 0 ? module : module.substring(0, ref));
+        }
+        return deps;
+    }
+
+    /** The module names a buf.lock pins. */
+    private static Set<String> lockedModules(byte[] content) throws FormatException {
+        JsonNode root = parse(content);
+        if (root == null) {
+            throw new FormatException("it is empty");
+        }
+        if (!root.isObject()) {
+            throw new FormatException("its top level is " + describe(root) + ", not a mapping");
+        }
+        JsonNode version = root.get("version");
+        boolean v1 = version != null && "v1".equals(version.textValue());
+        if (!v1 && (version == null || !"v2".equals(version.textValue()))) {
+            throw new FormatException((version == null ? "it has no version" : "its version is " + describe(version))
+                    + ", and protolake reads v1 and v2 locks");
+        }
+        Set<String> modules = new LinkedHashSet<>();
+        List<JsonNode> entries = list(root, "deps");
+        for (int i = 0; i < entries.size(); i++) {
+            JsonNode entry = entries.get(i);
+            if (!entry.isObject()) {
+                throw new FormatException("deps entry " + (i + 1) + " is " + describe(entry) + ", not a mapping");
+            }
+            List<String> parts = new ArrayList<>();
+            for (String key : v1 ? List.of("remote", "owner", "repository") : List.of("name")) {
+                JsonNode part = entry.get(key);
+                if (part == null || !part.isTextual()) {
+                    throw new FormatException("deps entry " + (i + 1) + " has no " + key + " string");
+                }
+                parts.add(part.textValue());
+            }
+            modules.add(String.join("/", parts));
+        }
+        return modules;
+    }
+
+    /** A document's list at key: none when the document is empty, or the key is absent or null. */
+    private static List<JsonNode> list(JsonNode root, String key) throws FormatException {
+        if (root == null) {
+            return List.of();
+        }
+        if (!root.isObject()) {
+            throw new FormatException("its top level is " + describe(root) + ", not a mapping");
+        }
+        JsonNode value = root.get(key);
+        if (value == null || value.isNull()) {
+            return List.of();
+        }
+        if (!value.isArray()) {
+            throw new FormatException(key + " is " + describe(value) + ", not a list");
+        }
+        List<JsonNode> items = new ArrayList<>();
+        value.forEach(items::add);
+        return items;
+    }
+
+    /** The YAML document in content, or null when it holds none (an empty file, or only comments). */
+    private static JsonNode parse(byte[] content) throws FormatException {
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
+        } catch (CharacterCodingException e) {
+            throw new FormatException("it is not UTF-8: " + e);
+        }
+        JsonNode root;
+        try {
+            refuseAliasesAndMerges(text);
+            root = YAML.readTree(text);
+        } catch (JsonProcessingException e) {
+            throw new FormatException(at(e.getLocation()) + oneLine(e.getOriginalMessage()));
+        } catch (IOException | RuntimeException e) {
+            throw new FormatException(oneLine(String.valueOf(e)));
+        }
+        return root == null || root.isMissingNode() || root.isNull() ? null : root;
+    }
+
+    /**
+     * Jackson reads a YAML alias as its anchor's name, and a merge key as an
+     * ordinary key, where buf's decoder resolves both: either could hide or
+     * invent a dep, so both are refused.
+     */
+    private static void refuseAliasesAndMerges(String text) throws IOException, FormatException {
+        try (JsonParser tokens = YAML.getFactory().createParser(text)) {
+            for (JsonToken token = tokens.nextToken(); token != null; token = tokens.nextToken()) {
+                if (((YAMLParser) tokens).isCurrentAlias()) {
+                    throw new FormatException(at(tokens.currentTokenLocation()) + "a YAML alias (*"
+                            + printable(tokens.getText()) + "), which protolake does not resolve");
+                }
+                if (token == JsonToken.FIELD_NAME && "<<".equals(tokens.currentName())) {
+                    throw new FormatException(at(tokens.currentTokenLocation())
+                            + "a YAML merge key (<<), which protolake does not resolve");
+                }
+            }
+        }
+    }
+
+    private static String at(com.fasterxml.jackson.core.JsonLocation location) {
+        return location == null ? "" : "line " + location.getLineNr() + ", column " + location.getColumnNr() + ": ";
+    }
+
+    private static String describe(JsonNode node) {
+        return switch (node.getNodeType()) {
+            case OBJECT -> "a mapping";
+            case ARRAY -> "a list";
+            case NULL -> "null";
+            default -> "the " + node.getNodeType().name().toLowerCase(Locale.ROOT) + " " + printable(node.asText());
+        };
+    }
+
+    private static String names(Iterable<String> modules) {
+        List<String> printed = new ArrayList<>();
+        modules.forEach(module -> printed.add(printable(module)));
+        return String.join(", ", printed);
+    }
+
+    /**
+     * A value as a person can read it: as it is when every character shows as
+     * itself, otherwise quoted with each control, format, separator or lone
+     * surrogate character escaped, so an invisible one cannot make two
+     * different names look alike.
+     */
+    static String printable(String value) {
+        StringBuilder out = new StringBuilder();
+        boolean plain = !value.isEmpty();
+        for (int i = 0; i < value.length(); ) {
+            int c = value.codePointAt(i);
+            i += Character.charCount(c);
+            int type = Character.getType(c);
+            boolean hidden = c == ' ' || type == Character.CONTROL || type == Character.FORMAT
+                    || type == Character.SPACE_SEPARATOR || type == Character.LINE_SEPARATOR
+                    || type == Character.PARAGRAPH_SEPARATOR || type == Character.SURROGATE
+                    || type == Character.PRIVATE_USE || type == Character.UNASSIGNED;
+            if (hidden && c != ' ') {
+                out.append(String.format("\\u%04x", c));
+            } else if (c == '"' || c == '\\') {
+                out.append('\\').appendCodePoint(c);
+            } else {
+                out.appendCodePoint(c);
+            }
+            plain &= !hidden && c != '"' && c != '\\';
+        }
+        return plain ? out.toString() : "\"" + out + "\"";
+    }
+
+    private static String oneLine(String message) {
+        return message == null ? "" : message.replaceAll("\\s+", " ").trim();
+    }
+
+    /** A buf.yaml or buf.lock whose content is not what the check reads. */
+    private static final class FormatException extends Exception {
+        FormatException(String message) {
+            super(message, null, false, false);
+        }
+    }
+}

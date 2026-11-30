@@ -38,9 +38,11 @@ import java.util.Set;
  * hold is validated in this copy instead: its buf.yaml, buf.lock and protos,
  * plus the provided files, which lint leaves out ({@link #providedPaths()}).
  * The breaking check compares such copies whenever the lake or the commit it
- * is measured from needs a provided proto ({@link #breakingInputs}). The lake
- * is never written, except for the buf.lock that {@code buf dep update}
- * refreshes, which validation does for every lake ({@link #copyLockBack()}).
+ * is measured from needs a provided proto ({@link #breakingInputs}).
+ * Validation never writes the lake. The one write is the buf.lock that
+ * {@code buf dep update} rewrites in a copy when the lock is updated
+ * (BufLock#update, which {@code ./protolakew pin} runs), written back by
+ * {@link #copyLockBack()}.
  */
 final class ProvidedProtoOverlay implements AutoCloseable {
 
@@ -119,9 +121,10 @@ final class ProvidedProtoOverlay implements AutoCloseable {
     }
 
     /**
-     * Writes back each buf.lock {@code buf dep update} changed in the copy,
-     * keeping the lake file's permissions. A lock that did not change is
-     * never written. One that did is refused, with the reason, when the lake's
+     * Writes back each buf.lock {@code buf dep update} changed in the copy
+     * (BufLock#update; validation never updates the lock), keeping the lake
+     * file's permissions. A lock that did not change is never written. One
+     * that did is refused, with the reason, when the lake's
      * buf.lock is a symbolic link: the link may lead out of the lake, to
      * another lake's lock, and protolake writes only regular files inside the
      * lake. The write itself follows no link below the lake (writeInsideLake).
@@ -141,7 +144,7 @@ final class ProvidedProtoOverlay implements AutoCloseable {
                 throw new IOException(relative + " is a symbolic link, and buf dep update changed the lock it "
                         + "resolves to. protolake writes a lake's buf.lock only as a regular file inside the lake, "
                         + "never through a link that may lead out of it: replace the link with a copy of the file it "
-                        + "points to, or run buf dep update in the lake yourself.");
+                        + "points to, then run ./protolakew pin again.");
             }
             writeInsideLake(relative, updated);
         }
@@ -177,9 +180,9 @@ final class ProvidedProtoOverlay implements AutoCloseable {
             if (!(lakeStream instanceof SecureDirectoryStream<Path> lakeDirectory)) {
                 throw new IOException(relative + " changed, but this platform cannot open the lake's directories "
                         + "without following symbolic links (the JDK offers no SecureDirectoryStream here), so "
-                        + "protolake does not write it back: a directory swapped for a link mid-write could send the "
-                        + "write out of the lake. Run buf dep update in the lake yourself, or validate in the "
-                        + "protolake image.");
+                        + "protolake does not write back the lock buf dep update wrote: a directory swapped for a "
+                        + "link mid-write could send the write out of the lake. Run ./protolakew pin, which runs "
+                        + "in the protolake image.");
             }
             writeBelow(lakeDirectory, relative, 0, content);
         }
