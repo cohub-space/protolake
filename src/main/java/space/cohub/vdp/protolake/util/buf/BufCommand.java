@@ -149,20 +149,28 @@ public class BufCommand {
     }
 
     /**
-     * Runs buf dep update to resolve module dependencies (googleapis, protovalidate, etc.).
-     * Non-fatal: logs warnings but does not throw if dep resolution encounters compilation errors.
+     * Runs buf dep update, which resolves each buf.yaml dep, at its
+     * {@code :<ref>} or else its newest commit, from its registry (buf.build
+     * for protolake's defaults) and rewrites buf.lock. Any exit code other
+     * than 0 is a failure, 1 and 100 included: run lets those through
+     * as lint and breaking findings, and the update has no findings.
      *
      * @param directory the directory containing buf.yaml with deps
+     * @throws IOException when buf cannot run or exits non-zero, with buf's stderr
+     *         (on exit 1 or 100 with nothing on stderr, its stdout)
      */
-    public void modUpdate(Path directory) throws IOException {
+    public void depUpdate(Path directory) throws IOException {
         LOG.debugf("Running buf dep update in: %s", directory);
+        BufResult result;
         try {
-            runWithOutput(directory, "dep", "update");
+            result = run(directory, Map.of(), "dep", "update");
         } catch (IOException e) {
-            // buf dep update may exit non-zero if protos have compilation issues against
-            // resolved deps (e.g. BSR protovalidate version mismatch). This is non-fatal
-            // since the Bazel build uses its own dep versions from MODULE.bazel.
-            LOG.warnf("buf dep update had issues (non-fatal): %s", e.getMessage());
+            throw new IOException("buf dep update failed: " + e.getMessage(), e);
+        }
+        if (result.exitCode() != 0) {
+            List<String> output = result.stderr().isEmpty() ? result.stdout() : result.stderr();
+            throw new IOException("buf dep update failed with exit code " + result.exitCode()
+                + (output.isEmpty() ? " and printed nothing" : ": " + String.join("\n", output)));
         }
     }
 

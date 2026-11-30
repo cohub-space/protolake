@@ -32,7 +32,10 @@ import java.util.regex.Pattern;
  * ensure cross-bundle dependencies are properly validated. A lake that
  * imports a proto the protolake image provides (CohubApiModule) is checked
  * on a copy that holds that proto too (ProvidedProtoOverlay), since buf
- * resolves imports only from the lake and its buf.yaml deps.
+ * resolves imports only from the lake and its buf.yaml deps. buf resolves
+ * those deps from the lake's buf.lock, which validation reads as written and
+ * never updates: a lock that does not pin every dep is refused before buf
+ * runs (BufLock).
  */
 @ApplicationScoped
 public class ValidationRunner {
@@ -66,7 +69,9 @@ public class ValidationRunner {
      * Validates an entire lake.
      *
      * When skipValidation is true, all checks are skipped and the phase is marked as SKIPPED.
-     * Otherwise, runs buf against all proto files in the lake, checking for:
+     * Otherwise, checks that the lake's buf.lock pins every buf.yaml dep, failing with that
+     * one refusal and no buf command when it does not (BufLock#check), then runs buf against
+     * all proto files in the lake, checking for:
      * - Compilation errors
      * - Lint violations
      * - Breaking changes
@@ -119,8 +124,45 @@ public class ValidationRunner {
         List<ValidationError> errors = new ArrayList<>();
         ProvidedProtoOverlay overlay = null;
 
+        if (Files.exists(lakePath.resolve(BufLock.WORKSPACE_FILE))) {
+            LOG.warn(BufLock.WORKSPACE_WARNING);
+            logs.add(BufLock.WORKSPACE_WARNING);
+            errors.add(ValidationError.newBuilder()
+                .setType(ValidationError.Type.DEPENDENCY)
+                .setMessage(BufLock.WORKSPACE_WARNING)
+                .setSeverity(ValidationError.Severity.WARNING)
+                .build());
+        }
+
         try {
             List<String> provided = ProvidedProtoOverlay.neededImports(lakePath, CohubApiModule.IMPORT_PATHS);
+
+            // Before any buf command, so none resolves a dep that buf.lock does not pin.
+            java.util.Optional<BufLock.Problem> lockProblem = BufLock.check(lakePath);
+            if (lockProblem.isPresent()) {
+                String refusal = lockProblem.get().refusal(provided.isEmpty());
+                logs.add(refusal);
+                errors.add(ValidationError.newBuilder()
+                    .setFile(lockProblem.get().file())
+                    .setType(ValidationError.Type.DEPENDENCY)
+                    .setMessage(refusal)
+                    .setSeverity(ValidationError.Severity.ERROR)
+                    .build());
+                validationStatus
+                    .setStatus(PhaseStatus.Status.FAILED)
+                    .setEndTime(Timestamp.newBuilder()
+                        .setSeconds(Instant.now().getEpochSecond())
+                        .build())
+                    .setErrorMessage(refusal)
+                    .addAllLogLines(logs);
+                BuildOperationMetadata updatedMetadata = metadata.toBuilder()
+                    .setPhaseStatuses(metadata.getPhaseStatuses().toBuilder()
+                        .setValidation(validationStatus.build())
+                        .build())
+                    .build();
+                return buildValidationResult(errors, updatedMetadata);
+            }
+
             if (!provided.isEmpty()) {
                 overlay = ProvidedProtoOverlay.create(lakePath, cohubApiModule.path(), provided);
                 logs.add("buf checks a copy of the lake's protos that also holds " + String.join(", ", provided)
@@ -128,13 +170,6 @@ public class ValidationRunner {
             }
             Path bufDir = overlay == null ? lakePath : overlay.root();
             List<String> excluded = overlay == null ? List.of() : overlay.providedPaths();
-
-            // Resolve buf module dependencies (googleapis, protovalidate, etc.)
-            validationStatus.setSubPhase("Resolving proto dependencies");
-            bufCommand.modUpdate(bufDir);
-            if (overlay != null) {
-                overlay.copyLockBack();
-            }
 
             // Run buf build (compilation check)
             validationStatus.setSubPhase("Running proto compilation checks");
@@ -326,8 +361,8 @@ public class ValidationRunner {
         return base;
     }
 
-    /** Deletes a temporary copy of the lake; a failure is logged, never fails the validation. */
-    private static void closeQuietly(AutoCloseable copy) {
+    /** Deletes a temporary copy of the lake; a failure is logged, never fails the validation or the update. */
+    static void closeQuietly(AutoCloseable copy) {
         try {
             copy.close();
         } catch (Exception e) {

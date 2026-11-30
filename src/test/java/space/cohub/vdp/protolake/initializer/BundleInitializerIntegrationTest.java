@@ -1,6 +1,8 @@
 package space.cohub.vdp.protolake.initializer;
 
+import io.quarkus.test.InjectMock;
 import io.quarkus.test.junit.QuarkusTest;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.util.BundleUtil;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
@@ -44,6 +46,10 @@ public class BundleInitializerIntegrationTest extends InitializerTestBase {
     @Inject
     LakeInitializer lakeInitializer;
     
+    // Lake creation's buf dep update reads buf.build; LakeInitializerBufLockTest covers it.
+    @InjectMock
+    BufLock bufLock;
+
     @Inject
     WorkspaceInitializer workspaceInitializer;
     

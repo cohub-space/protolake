@@ -9,6 +9,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import picocli.CommandLine;
 import protolake.v1.Lake;
 import space.cohub.vdp.protolake.initializer.WorkspaceInitializer;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.bazel.BazelCommand;
 
@@ -19,20 +20,27 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Writes or refreshes the lake's Maven lock, {@code maven_install.json}: renders
- * the workspace, runs rules_jvm_external's {@code bazel run @maven//:pin} with
- * {@code REPIN=1}, then renders again so MODULE.bazel pins the lake's Maven
- * artifacts to the new lock. The pin resolves the artifacts from Maven Central.
+ * Writes or refreshes the lake's two locks, in this order: renders the
+ * workspace; rewrites {@code buf.lock} with {@code buf dep update}, which
+ * reads each buf.yaml dep's registry, buf.build for protolake's defaults
+ * (BufLock#update); runs rules_jvm_external's {@code bazel run @maven//:pin}
+ * with {@code REPIN=1}, which writes {@code maven_install.json} from Maven
+ * Central; then renders again so MODULE.bazel pins the lake's Maven artifacts
+ * to the new lock. A failure before the second render puts both locks back as
+ * they were; a failed second render keeps the new ones.
  *
- * <p>A lake's maintainer runs it once to adopt the lock, and again whenever a
- * build fails on a stale one.
+ * <p>A lake's maintainer runs it once to adopt the locks, and again whenever a
+ * build fails on a stale or incomplete one.
  */
 @Dependent
 @CommandLine.Command(name = "pin",
-        description = "Pin the lake's Maven artifacts in maven_install.json (resolves from Maven Central)")
+        description = "Pin the lake's buf deps in buf.lock (resolves from their registry, buf.build for the"
+                + " defaults) and its Maven artifacts in maven_install.json (resolves from Maven Central)")
 public class PinCommand implements Runnable {
 
     private static final String LOCK = WorkspaceInitializer.MAVEN_LOCK_FILE;
@@ -52,6 +60,9 @@ public class PinCommand implements Runnable {
     @Inject
     BazelCommand bazelCommand;
 
+    @Inject
+    BufLock bufLock;
+
     @ConfigProperty(name = "protolake.storage.base-path")
     String basePath;
 
@@ -59,7 +70,9 @@ public class PinCommand implements Runnable {
     public void run() {
         Lake lake;
         Path lock;
+        Path bufLockFile;
         byte[] before;
+        byte[] bufBefore;
         String entry = lakePath == null ? basePath : lakePath;
         try {
             Path directory = resolveLakePath();
@@ -67,11 +80,10 @@ public class PinCommand implements Runnable {
             lake = lakeResolver.resolveLake(directory);
             lock = LakeUtil.getLocalPath(lake, basePath).resolve(LOCK);
             entry = lock.toString();
-            try {
-                before = Files.readAllBytes(lock);
-            } catch (NoSuchFileException e) {
-                before = null;
-            }
+            before = readIfPresent(lock);
+            bufLockFile = lock.resolveSibling(BufLock.LOCK_FILE);
+            entry = bufLockFile.toString();
+            bufBefore = readIfPresent(bufLockFile);
         } catch (Exception e) {
             System.err.println("[protolake] Pin failed at " + failure(entry, e));
             System.err.println("[protolake] Nothing was changed.");
@@ -79,7 +91,14 @@ public class PinCommand implements Runnable {
         }
         Path root = lock.getParent();
         boolean keptLock = before != null && isLock(before);
+        // A buf.lock the check cannot parse is set aside for the update, so this command, validation's
+        // remedy for it, replaces it. A link stays: putting it back would write a file in its place.
+        boolean keptBufLock = bufBefore != null
+                && (BufLock.isLock(bufBefore) || Files.isSymbolicLink(bufLockFile));
+        Set<String> bufDeps;
         String step = "Pin failed";
+        Path at = lock;
+        String advice = null;
 
         try {
             // With a lock_file, rules_jvm_external writes the pin to that path and reads an
@@ -94,33 +113,70 @@ public class PinCommand implements Runnable {
                 Files.write(lock, new byte[0]);
             }
             workspaceInitializer.initializeWorkspace(lake);
+            at = bufLockFile;
+            if (bufBefore != null && !keptBufLock) {
+                System.out.println("[protolake] " + BufLock.LOCK_FILE + " cannot be parsed as a v1 or v2 lock,"
+                        + " so buf dep update starts without one.");
+                Files.delete(bufLockFile);
+            }
+            advice = keptBufLock ? "If buf rejected the contents of " + bufLockFile
+                    + ", delete that file and run ./protolakew pin to regenerate it." : null;
+            bufDeps = bufLock.update(root);
+            at = lock;
+            advice = keptLock ? "If rules_jvm_external rejected the contents of " + lock
+                    + ", delete that file and run ./protolakew pin to regenerate it." : null;
             bazelCommand.runWithOutput(root, Map.of("REPIN", "1"), "run", "@maven//:pin");
             step = "Could not verify the result of bazel run @maven//:pin";
             requirePinnedLock(lock);
         } catch (Exception e) {
-            System.err.println("[protolake] " + step + " at " + failure(lock.toString(), e));
-            System.err.println("[protolake] " + restore(lock, before)
-                    + " MODULE.bazel is rendered again by the next build."
+            System.err.println("[protolake] " + step + " at " + failure(at.toString(), e));
+            System.err.println("[protolake] " + restore(lock, before));
+            System.err.println("[protolake] " + restore(bufLockFile, bufBefore));
+            System.err.println("[protolake] MODULE.bazel is rendered again by the next build."
                     + " Run ./protolakew pin again once the cause above is fixed.");
-            if (keptLock) {
-                System.err.println("[protolake] If rules_jvm_external rejected the contents of " + lock
-                        + ", delete that file and run ./protolakew pin to regenerate it.");
+            if (advice != null) {
+                System.err.println("[protolake] " + advice);
             }
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
 
+        // A buf.yaml with no deps needs no buf.lock, and the update read none.
+        String written = bufDeps.isEmpty() ? LOCK : LOCK + " and " + BufLock.LOCK_FILE;
         try {
             workspaceInitializer.initializeWorkspace(lake);
         } catch (Exception e) {
-            System.err.println("[protolake] The pin wrote " + LOCK + ", but rendering the workspace again failed at "
+            System.err.println("[protolake] The pin wrote " + written + ", but rendering the workspace again failed at "
                     + failure(root.toString(), e));
-            System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + LOCK + ".");
+            System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + written + ".");
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
+        }
+        if (!bufDeps.isEmpty()) {
+            System.out.println("[protolake] Pinned the lake's buf deps in " + BufLock.LOCK_FILE + ", resolved from "
+                    + String.join(", ", registries(bufDeps)) + ".");
         }
         System.out.println("[protolake] Pinned the lake's Maven artifacts in " + LOCK
                 + ", resolved from Maven Central (https://repo1.maven.org/maven2).");
-        System.out.println("[protolake] Commit " + LOCK + ". Builds then check each download from the lake's"
-                + " @maven repository against its recorded SHA-256.");
+        System.out.println("[protolake] Commit " + written + ". Builds then check each download from the lake's"
+                + " @maven repository against its recorded SHA-256"
+                + (bufDeps.isEmpty() ? "." : ", and validate the protos against the module commits buf.lock pins."));
+    }
+
+    private static byte[] readIfPresent(Path file) throws IOException {
+        try {
+            return Files.readAllBytes(file);
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+    }
+
+    /** The registries buf.yaml's deps name: each module name's first part, {@code <remote>}. */
+    private static Set<String> registries(Set<String> deps) {
+        Set<String> remotes = new LinkedHashSet<>();
+        for (String dep : deps) {
+            int slash = dep.indexOf('/');
+            remotes.add(slash < 0 ? dep : dep.substring(0, slash));
+        }
+        return remotes;
     }
 
     // rules_jvm_external 6.10 selects the importer by version before it reads the artifact entries.
@@ -155,21 +211,22 @@ public class PinCommand implements Runnable {
         return path + ": " + cause;
     }
 
-    /** Puts the lock back as it was before the pin (none, or its bytes) and says what it did. */
+    /** Puts a lock back as it was before the pin (none, or its bytes) and says what it did. */
     static String restore(Path lock, byte[] before) {
+        String name = lock.getFileName().toString();
         try {
             if (before == null) {
                 return Files.deleteIfExists(lock)
-                        ? "Removed the " + LOCK + " the pin created; the lake has no lock, as before."
-                        : "The lake has no " + LOCK + ", as before.";
+                        ? "Removed the " + name + " the pin created; the lake has none, as before."
+                        : "The lake has no " + name + ", as before.";
             }
             if (Files.isRegularFile(lock) && Arrays.equals(Files.readAllBytes(lock), before)) {
-                return LOCK + " is unchanged.";
+                return name + " is unchanged.";
             }
             Files.write(lock, before);
-            return "Put " + LOCK + " back as it was before the pin.";
+            return "Put " + name + " back as it was before the pin.";
         } catch (IOException e) {
-            return "Could not put " + LOCK + " back as it was before the pin at " + failure(lock.toString(), e) + ".";
+            return "Could not put " + name + " back as it was before the pin at " + failure(lock.toString(), e) + ".";
         }
     }
 

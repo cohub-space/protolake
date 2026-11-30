@@ -5,12 +5,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import picocli.CommandLine;
 import protolake.v1.Lake;
 import space.cohub.vdp.protolake.initializer.WorkspaceInitializer;
+import space.cohub.vdp.protolake.pipeline.BufLock;
+import space.cohub.vdp.protolake.pipeline.BufLocks;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.bazel.BazelCommand;
+import space.cohub.vdp.protolake.util.buf.BufCommand;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -21,15 +26,19 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * {@code protolake pin} renders the workspace, runs {@code bazel run @maven//:pin}
- * with {@code REPIN=1} in the lake root, then renders again; a Bazel failure
- * exits non-zero, skips the second render and leaves {@code maven_install.json}
- * as it was. Plain JUnit, with hand-written fakes for the injected beans.
+ * {@code protolake pin} renders the workspace, rewrites {@code buf.lock} with
+ * buf dep update and reads it back, runs {@code bazel run @maven//:pin} with
+ * {@code REPIN=1} in the lake root and reads {@code maven_install.json} back,
+ * then renders again; a failure at any step before that render exits 1 and
+ * leaves both locks as they were. Plain JUnit: hand-written fakes stand in for
+ * the injected beans and for buf, and the real BufLock reads the lock buf
+ * leaves.
  */
 class PinCommandTest {
 
@@ -37,17 +46,30 @@ class PinCommandTest {
     private static final String STALE = PINNED.replace("\"3\"", "\"2\"");
     private static final String UNSUPPORTED = PINNED.replace("\"3\"", "3");
     private static final String HALF_WRITTEN = "{\"version\": \"2\", \"artifa";
+    private static final String GOOGLEAPIS = "buf.build/googleapis/googleapis";
+    private static final String BUF_PINNED = "version: v1\ndeps:\n  - remote: buf.build\n    owner: googleapis\n"
+            + "    repository: googleapis\n    commit: c17df5b2beca46928cc87d5656bd5343\n";
+    private static final String BUF_STALE = BUF_PINNED.replace("c17df5b2", "0000aaaa");
+    private static final String BUF_UNPARSEABLE = "version: v1\ndeps: [\n";
+    private static final String RETRY = "[protolake] MODULE.bazel is rendered again by the next build."
+            + " Run ./protolakew pin again once the cause above is fixed.";
 
     @TempDir
     Path tmp;
 
     private Path root;
     private Path lock;
+    private Path bufLock;
     private final List<String> steps = new ArrayList<>();
     private boolean resolveFails;
     private enum PinWrite { COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL }
 
     private PinWrite write = PinWrite.COMPLETE;
+    /** What the stand-in for buf dep update does in the directory it runs in. */
+    private enum BufWrite { PINNED, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
+
+    private BufWrite bufWrite = BufWrite.PINNED;
+    private boolean firstRenderFails;
     private boolean secondRenderFails;
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
@@ -58,6 +80,8 @@ class PinCommandTest {
     void setUp() throws IOException {
         root = Files.createDirectories(tmp.resolve("demo"));
         lock = root.resolve("maven_install.json");
+        bufLock = root.resolve("buf.lock");
+        Files.writeString(root.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\n");
         originalOut = System.out;
         originalErr = System.err;
         System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
@@ -71,35 +95,227 @@ class PinCommandTest {
     }
 
     @Test
-    void noLock_rendersPinsWithRepinInTheLakeRoot_thenRendersWithTheNewLock() throws IOException {
+    void noLocks_rendersUpdatesBufPinsWithRepinInTheLakeRoot_thenRendersWithTheNewLock() throws IOException {
         int exit = pin();
 
         assertThat(exit).as(output()).isZero();
         assertThat(steps).containsExactly(
                 "render, lock empty",
+                "buf dep update in " + root + ", buf.lock absent",
                 "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock empty",
                 "render, lock " + PINNED);
         assertThat(lock).hasContent(PINNED);
+        assertThat(bufLock).hasContent(BUF_PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains(
                 "[protolake] The lake has no maven_install.json yet, so the pin starts from an empty one.",
+                "[protolake] Pinned the lake's buf deps in buf.lock, resolved from buf.build.\n",
                 "[protolake] Pinned the lake's Maven artifacts in maven_install.json,"
                         + " resolved from Maven Central (https://repo1.maven.org/maven2).",
-                "[protolake] Commit maven_install.json. Builds then check each download from the lake's"
-                        + " @maven repository against its recorded SHA-256.");
+                "[protolake] Commit maven_install.json and buf.lock. Builds then check each download from the lake's"
+                        + " @maven repository against its recorded SHA-256, and validate the protos against the"
+                        + " module commits buf.lock pins.\n");
     }
 
     @Test
-    void staleLock_isKeptForTheRepin() throws IOException {
+    void staleLocks_areKeptForTheRefresh() throws IOException {
         Files.writeString(lock, STALE);
+        Files.writeString(bufLock, BUF_STALE);
 
         int exit = pin();
 
         assertThat(exit).as(output()).isZero();
         assertThat(steps).containsExactly(
                 "render, lock " + STALE,
+                "buf dep update in " + root + ", buf.lock " + BUF_STALE,
                 "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock " + STALE,
                 "render, lock " + PINNED);
         assertThat(lock).hasContent(PINNED);
+        assertThat(bufLock).hasContent(BUF_PINNED);
+    }
+
+    @Test
+    void aBufYamlWithoutDeps_needsNoBufLock_andPinNamesOnlyTheMavenLock() throws IOException {
+        Files.writeString(root.resolve("buf.yaml"), "version: v1\n");
+        bufWrite = BufWrite.NOTHING;
+
+        assertThat(pin()).as(output()).isZero();
+        assertThat(bufLock).doesNotExist();
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertThat(stdout).doesNotContain("buf.lock").contains("[protolake] Commit maven_install.json."
+                + " Builds then check each download from the lake's @maven repository against its recorded SHA-256.\n");
+    }
+
+    enum FailingStep { FIRST_RENDER, BUF_UPDATE, BUF_READ_BACK, BAZEL, MAVEN_READ_BACK }
+
+    static Stream<Arguments> failures() {
+        List<Arguments> cases = new ArrayList<>();
+        for (FailingStep step : FailingStep.values()) {
+            cases.add(Arguments.of(step, false));
+            cases.add(Arguments.of(step, true));
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "fails at {0}, locks before: {1}")
+    @MethodSource("failures")
+    void aFailureAtEachStep_exitsOne_printsItFirst_andLeavesBothLocksAsTheyWere(FailingStep failing, boolean locked)
+            throws IOException {
+        if (locked) {
+            Files.writeString(lock, STALE);
+            Files.writeString(bufLock, BUF_STALE);
+        }
+        firstRenderFails = failing == FailingStep.FIRST_RENDER;
+        bufWrite = switch (failing) {
+            case BUF_UPDATE -> BufWrite.PARTIAL_FAILURE;
+            case BUF_READ_BACK -> BufWrite.LACKING;
+            default -> BufWrite.PINNED;
+        };
+        write = switch (failing) {
+            case BAZEL -> PinWrite.PARTIAL_FAILURE;
+            case MAVEN_READ_BACK -> PinWrite.INVALID_FORMAT;
+            default -> PinWrite.COMPLETE;
+        };
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+
+        String first = switch (failing) {
+            case FIRST_RENDER -> "[protolake] Pin failed at " + lock + ": java.io.IOException: render failed";
+            case BUF_UPDATE -> "[protolake] Pin failed at " + bufLock
+                    + ": java.io.IOException: buf dep update failed with exit code 1: Failure: no route to buf.build";
+            case BUF_READ_BACK -> "[protolake] Pin failed at " + bufLock + ": java.io.IOException: buf dep update"
+                    + " exited 0, but buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares";
+            case BAZEL -> "[protolake] Pin failed at " + lock + ": java.io.IOException: Bazel command failed";
+            case MAVEN_READ_BACK -> "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock;
+        };
+        boolean mavenTouched = failing == FailingStep.BAZEL || failing == FailingStep.MAVEN_READ_BACK;
+        String mavenAccount = "[protolake] " + (locked
+                ? mavenTouched ? "Put maven_install.json back as it was before the pin." : "maven_install.json is unchanged."
+                : "Removed the maven_install.json the pin created; the lake has none, as before.");
+        boolean bufTouched = failing != FailingStep.FIRST_RENDER;
+        String bufAccount = "[protolake] " + (locked
+                ? bufTouched ? "Put buf.lock back as it was before the pin." : "buf.lock is unchanged."
+                : bufTouched ? "Removed the buf.lock the pin created; the lake has none, as before."
+                        : "The lake has no buf.lock, as before.");
+        String stderr = err.toString(StandardCharsets.UTF_8);
+        assertThat(stderr).as(output()).startsWith(first).containsSubsequence(first, mavenAccount, bufAccount, RETRY);
+        if (locked) {
+            assertThat(lock).hasContent(STALE);
+            assertThat(bufLock).hasContent(BUF_STALE);
+        } else {
+            assertThat(lock).doesNotExist();
+            assertThat(bufLock).doesNotExist();
+        }
+        assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("[protolake] Pinned", "[protolake] Commit");
+        List<String> ran = steps.stream().map(step -> step.substring(0, step.indexOf(' '))).toList();
+        assertThat(ran).as("the steps up to the failure, in order, and no second render")
+                .isEqualTo(List.of("render,", "buf", "bazel").subList(0, switch (failing) {
+                    case FIRST_RENDER -> 1;
+                    case BUF_UPDATE, BUF_READ_BACK -> 2;
+                    case BAZEL, MAVEN_READ_BACK -> 3;
+                }));
+    }
+
+    @Test
+    void unreadableBufLock_stopsBeforeAnyStep_namingThePathAndTheCause() throws IOException {
+        Files.writeString(lock, STALE);
+        Files.createDirectory(bufLock);
+        IOException cause = assertThrows(IOException.class, () -> Files.readAllBytes(bufLock));
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(steps).isEmpty();
+        assertThat(lock).hasContent(STALE);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] Pin failed at " + bufLock + ": " + cause + "\n", "[protolake] Nothing was changed.");
+    }
+
+    @Test
+    void unparseableBufLock_isSetAside_soBufWritesANewOne() throws IOException {
+        Files.writeString(bufLock, BUF_UNPARSEABLE);
+
+        assertThat(pin()).as(output()).isZero();
+        assertThat(steps).contains("buf dep update in " + root + ", buf.lock absent");
+        assertThat(bufLock).hasContent(BUF_PINNED);
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] buf.lock cannot be parsed as a v1 or v2 lock, so buf dep update starts without one.");
+    }
+
+    @Test
+    void unparseableBufLock_setAside_isPutBackWhenALaterStepFails() throws IOException {
+        Files.writeString(bufLock, BUF_UNPARSEABLE);
+        write = PinWrite.PARTIAL_FAILURE;
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(bufLock).hasContent(BUF_UNPARSEABLE);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("[protolake] Put buf.lock back as it was before the pin.");
+    }
+
+    @Test
+    void aBufLockThatIsALink_staysALink_andItsTargetIsPutBack() throws IOException {
+        Path target = Files.writeString(tmp.resolve("elsewhere.lock"), BUF_UNPARSEABLE);
+        Files.createSymbolicLink(bufLock, target);
+        bufWrite = BufWrite.PARTIAL_FAILURE;
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(bufLock).isSymbolicLink();
+        assertThat(target).hasContent(BUF_UNPARSEABLE);
+        assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("cannot be parsed");
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("[protolake] If buf rejected the contents of "
+                + bufLock + ", delete that file and run ./protolakew pin to regenerate it.");
+    }
+
+    @Test
+    void keptBufLockThatBufRejects_namesTheDeleteRemedy_whichWorks() throws IOException {
+        Files.writeString(bufLock, BUF_STALE);
+        bufWrite = BufWrite.PARTIAL_FAILURE;
+
+        assertThat(pin()).isEqualTo(1);
+        assertThat(bufLock).hasContent(BUF_STALE);
+        String stderr = err.toString(StandardCharsets.UTF_8);
+        assertThat(stderr).contains("[protolake] If buf rejected the contents of " + bufLock
+                + ", delete that file and run ./protolakew pin to regenerate it.");
+        assertThat(stderr).doesNotContain("rules_jvm_external");
+
+        Files.delete(bufLock);
+        bufWrite = BufWrite.PINNED;
+        assertThat(pin()).as(output()).isZero();
+        assertThat(bufLock).hasContent(BUF_PINNED);
+    }
+
+    @ParameterizedTest(name = "buf.lock {0}")
+    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable"})
+    void validationsRefusal_followedAsPrinted_leavesALockTheCheckPasses(String state) throws IOException {
+        switch (state) {
+            case "lacking" -> Files.writeString(bufLock, "version: v1\ndeps: []\n");
+            case "unparseable" -> Files.writeString(bufLock, BUF_UNPARSEABLE);
+            case "unreadable" -> Files.createDirectory(bufLock);
+            default -> { }
+        }
+        String refusal = BufLock.check(root).orElseThrow().refusal(true);
+        assertThat(refusal).contains("run ./protolakew pin in the lake");
+        if (state.equals("unreadable")) {
+            assertThat(refusal).contains("make it a readable file or remove it");
+            Files.delete(bufLock);
+        }
+
+        assertThat(pin()).as(output()).isZero();
+
+        assertThat(BufLock.check(root)).as("the check validation runs").isEmpty();
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("[protolake] Commit maven_install.json and buf.lock.");
+    }
+
+    @Test
+    void failedBufLockRestore_followsTheFailure_andTheMavenLockIsStillPutBack() throws IOException {
+        Files.writeString(lock, STALE);
+        bufWrite = BufWrite.DIRECTORY_AND_FAIL;
+
+        assertThat(pin()).isEqualTo(1);
+        String stderr = err.toString(StandardCharsets.UTF_8);
+        String first = "[protolake] Pin failed at " + bufLock + ": java.io.IOException: buf dep update failed";
+        String cleanup = "[protolake] Could not put buf.lock back as it was before the pin at " + bufLock
+                + ": java.nio.file.DirectoryNotEmptyException";
+        assertThat(stderr).startsWith(first)
+                .containsSubsequence(first, "[protolake] maven_install.json is unchanged.", cleanup, RETRY);
+        assertThat(lock).hasContent(STALE);
     }
 
     @ParameterizedTest
@@ -112,6 +328,7 @@ class PinCommandTest {
         assertThat(exit).as(output()).isZero();
         assertThat(steps).containsExactly(
                 "render, lock empty",
+                "buf dep update in " + root + ", buf.lock absent",
                 "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock empty",
                 "render, lock " + PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains(
@@ -135,19 +352,18 @@ class PinCommandTest {
         int exit = pin();
 
         assertThat(exit).as(output()).isNotZero();
-        assertThat(steps).hasSize(2);
+        assertThat(steps).hasSize(3);
         assertThat(steps.get(0)).startsWith("render, ");
-        assertThat(steps.get(1)).startsWith("bazel run @maven//:pin in " + root + " with {REPIN=1}");
+        assertThat(steps.get(2)).startsWith("bazel run @maven//:pin in " + root + " with {REPIN=1}");
         String stderr = err.toString(StandardCharsets.UTF_8);
         assertThat(stderr).contains(
                 "[protolake] Pin failed at " + lock + ": java.io.IOException: Bazel command failed with exit code 1",
                 "Error: coursier could not resolve io.grpc:grpc-api",
-                " MODULE.bazel is rendered again by the next build."
-                        + " Run ./protolakew pin again once the cause above is fixed.");
+                RETRY);
         if (content == null) {
             assertThat(lock).doesNotExist();
             assertThat(stderr).contains(
-                    "Removed the maven_install.json the pin created; the lake has no lock, as before.");
+                    "Removed the maven_install.json the pin created; the lake has none, as before.");
         } else {
             assertThat(lock).hasContent(content);
             assertThat(stderr).contains("Put maven_install.json back as it was before the pin.");
@@ -163,7 +379,7 @@ class PinCommandTest {
         write = PinWrite.NOTHING;
 
         assertThat(pin()).as(output()).isEqualTo(1);
-        assertThat(steps).hasSize(2);
+        assertThat(steps).hasSize(3);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(
                 "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock
                         + ": java.io.IOException: expected a rules_jvm_external lock in v1, v2 or v3 format");
@@ -181,7 +397,7 @@ class PinCommandTest {
         write = PinWrite.INVALID_FORMAT;
 
         assertThat(pin()).as(output()).isEqualTo(1);
-        assertThat(steps).hasSize(2);
+        assertThat(steps).hasSize(3);
         assertThat(Files.readString(lock)).isEqualTo(STALE);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains("Could not verify the result of bazel run @maven//:pin",
                 "Put maven_install.json back as it was before the pin.");
@@ -231,22 +447,26 @@ class PinCommandTest {
                 + ": java.nio.file.DirectoryNotEmptyException";
         assertThat(stderr).contains(first, cleanup);
         assertThat(stderr.indexOf(first)).isLessThan(stderr.indexOf(cleanup));
-        assertThat(steps).hasSize(2);
+        assertThat(stderr).as("the buf.lock restore still runs").contains(
+                "[protolake] Removed the buf.lock the pin created; the lake has none, as before.");
+        assertThat(bufLock).doesNotExist();
+        assertThat(steps).hasSize(3);
     }
 
     @Test
-    void secondRenderFailure_exitsNonZero_andKeepsTheNewLock() throws IOException {
+    void secondRenderFailure_exitsNonZero_andKeepsTheNewLocks() throws IOException {
         secondRenderFails = true;
 
         int exit = pin();
 
         assertThat(exit).as(output()).isNotZero();
-        assertThat(steps).hasSize(3);
+        assertThat(steps).hasSize(4);
         assertThat(lock).hasContent(PINNED);
+        assertThat(bufLock).hasContent(BUF_PINNED);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] The pin wrote maven_install.json, but rendering the workspace again failed at "
+                "[protolake] The pin wrote maven_install.json and buf.lock, but rendering the workspace again failed at "
                         + root + ": java.io.IOException: disk full\n",
-                "[protolake] The next build renders MODULE.bazel with the lock; commit maven_install.json.");
+                "[protolake] The next build renders MODULE.bazel with the lock; commit maven_install.json and buf.lock.");
     }
 
     @Test
@@ -302,11 +522,37 @@ class PinCommandTest {
             @Override
             public void initializeWorkspace(Lake renderedLake) throws IOException {
                 steps.add("render, lock " + lockState());
-                if (secondRenderFails && steps.size() == 3) {
+                if (firstRenderFails) {
+                    throw new IOException("render failed");
+                }
+                if (secondRenderFails && steps.size() == 4) {
                     throw new IOException("disk full");
                 }
             }
         };
+        command.bufLock = BufLocks.with(new BufCommand() {
+            @Override
+            public void depUpdate(Path directory) throws IOException {
+                Path written = directory.resolve("buf.lock");
+                steps.add("buf dep update in " + directory + ", buf.lock "
+                        + (Files.isRegularFile(written) ? Files.readString(written) : "absent"));
+                switch (bufWrite) {
+                    case PINNED -> Files.writeString(written, BUF_PINNED);
+                    case NOTHING -> { }
+                    case LACKING -> Files.writeString(written, "version: v1\ndeps: []\n");
+                    case PARTIAL_FAILURE -> {
+                        Files.writeString(written, "version: v1\n");
+                        throw new IOException("buf dep update failed with exit code 1: Failure: no route to buf.build");
+                    }
+                    case DIRECTORY_AND_FAIL -> {
+                        Files.deleteIfExists(written);
+                        Files.createDirectory(written);
+                        Files.createFile(written.resolve("child"));
+                        throw new IOException("buf dep update failed with exit code 1: Failure: no route to buf.build");
+                    }
+                }
+            }
+        }, tmp.resolve("module").toString());
         command.bazelCommand = new BazelCommand() {
             @Override
             public String runWithOutput(Path workingDir, Map<String, String> env, String... args) throws IOException {

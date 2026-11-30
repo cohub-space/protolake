@@ -1,5 +1,6 @@
 package space.cohub.vdp.protolake.initializer;
 
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.git.GitCommand;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
@@ -22,7 +23,9 @@ import java.util.Map;
  * Handles the initialization of new ProtoLakes.
  *
  * This includes creating the directory structure, initializing git,
- * setting up the Bazel workspace, and creating initial configuration files.
+ * setting up the Bazel workspace, creating initial configuration files, and
+ * writing the buf.lock that validation builds against, with one buf dep
+ * update that reads buf.build.
  */
 @ApplicationScoped
 public class LakeInitializer {
@@ -45,6 +48,9 @@ public class LakeInitializer {
 
     @Inject
     WorkspaceInitializer workspaceInitializer;
+
+    @Inject
+    BufLock bufLock;
 
     public String getBasePath() {
         return basePath;
@@ -106,6 +112,10 @@ public class LakeInitializer {
 
             // Create initial directory structure
             createDirectoryStructure(lakePath, name);
+
+            // The lake's first buf.lock goes into its first commit: validation reads the
+            // lock as written and never updates it.
+            bufLock.update(lakePath);
 
             // Initial git commit
             gitCommand.addAll(lakePath);
