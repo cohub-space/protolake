@@ -13,6 +13,7 @@ import protolake.v1.LakeConfig;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
@@ -98,6 +99,7 @@ public class LakeInitializer {
         }
         Files.createDirectories(lakePath);
 
+        boolean writingFirstBufLock = false;
         try {
             // Initialize git repository
             gitCommand.init(lakePath);
@@ -115,7 +117,9 @@ public class LakeInitializer {
 
             // The lake's first buf.lock goes into its first commit: validation reads the
             // lock as written and never updates it.
+            writingFirstBufLock = true;
             bufLock.update(lakePath);
+            writingFirstBufLock = false;
 
             // Initial git commit
             gitCommand.addAll(lakePath);
@@ -132,7 +136,16 @@ public class LakeInitializer {
             } catch (Exception ex) {
                 LOG.errorf(ex, "Failed to cleanup after initialization failure");
             }
-            throw new IOException("Failed to initialize lake: " + e.getMessage(), e);
+            String cause = e.getMessage();
+            if (writingFirstBufLock) {
+                String cleanup = Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)
+                        ? "The new lake directory was removed."
+                        : "Check " + lakePath + " for files left by this attempt.";
+                cause = "Could not resolve buf.yaml's deps to write the first buf.lock. " + cause + "\n" + cleanup
+                        + " Retry lake creation after correcting the cause above, with access to the deps' registry"
+                        + " (buf.build for the default deps).";
+            }
+            throw new IOException("Failed to initialize lake: " + cause, e);
         }
     }
 
