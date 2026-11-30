@@ -34,15 +34,17 @@ docker run --rm -v "$(pwd):/proto-lake" \
 # 3. Add your protos under my-service/v1/, then build.
 ./protolakew build
 
-# 4. Install to local registries (~/.m2, ~/.cache/pip, npm link).
+# 4. Install Java and Python packages locally (npm publishing is skipped by default).
 ./protolakew publish
 ```
 
 After step 4, the published artifacts are usable by local builds:
 - Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>/`
 - Python: `~/.cache/pip/simple/example_my_service_proto/`
-- JavaScript/TypeScript: `~/.proto-lake/npm-packages/` (or `npm link`ed
-  if you passed `--js-target <project>`)
+- JavaScript/TypeScript publishing defaults to `skip`.
+  Set `NPM_PUBLISH_MODE=file` to copy packages to `~/.proto-lake/npm-packages/`.
+  The `link` mode runs `npm link` in the container. `--js-target <project>`
+  selects `workspace` for a project install. Use `registry` for remote publishing.
 
 ## Daily commands
 

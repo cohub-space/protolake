@@ -308,21 +308,28 @@ class ProtolakewCredentialsTest {
         builder.environment().putAll(env);
         Process process = builder.start();
         boolean finished = false;
+        String cleanupDetail = "";
         try {
             process.getOutputStream().close();
             finished = process.waitFor(30, TimeUnit.SECONDS);
         } finally {
             if (!finished) {
-                process.descendants().forEach(ProcessHandle::destroyForcibly);
-                process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+                try {
+                    process.descendants().forEach(ProcessHandle::destroyForcibly);
+                } catch (RuntimeException e) {
+                    cleanupDetail = " (descendant cleanup failed: " + e + ")";
+                } finally {
+                    process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+                }
             }
         }
-        assertThat(finished).as("protolakew under %s timed out", bash).isTrue();
-        return new WrapperRun(process.exitValue(), Files.readString(log), records, Files.readAllLines(events));
+        String output = new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
+        assertThat(finished).as("protolakew under %s timed out%s%n%s", bash, cleanupDetail, output).isTrue();
+        return new WrapperRun(process.exitValue(), output, records, Files.readAllLines(events));
     }
 
     private DockerRun dockerRun(WrapperRun run) throws IOException {
-        assertThat(run.status()).as("protolakew exit status").isZero();
+        assertThat(run.status()).as("protolakew exit status%n%s", run.output()).isZero();
         assertThat(run.events().stream().filter("docker"::equals).count()).as("docker calls").isEqualTo(1);
         List<String> argv = nulSeparated(run.records().resolve("argv"));
         assertThat(argv).as("docker argv").startsWith("run").contains(IMAGE);
