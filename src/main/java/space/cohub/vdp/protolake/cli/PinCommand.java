@@ -146,6 +146,9 @@ public class PinCommand implements Runnable {
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
 
+        if (bufBefore.lostHardLinkTo(bufAfter)) {
+            System.out.println("[protolake] buf.lock no longer shares the original hard link.");
+        }
         String change = bufBefore.changeTo(bufAfter);
         String toCommit = change == null ? LOCK : LOCK + " and " + BufLock.LOCK_FILE;
         if (change != null) {
@@ -200,6 +203,10 @@ public class PinCommand implements Runnable {
             return Objects.equals(link, other.link) && Arrays.equals(bytes, other.bytes);
         }
 
+        boolean lostHardLinkTo(BufLockState after) {
+            return sharedFileKey != null && !sharedFileKey.equals(after.sharedFileKey);
+        }
+
         String changeTo(BufLockState after) {
             if (link != null && after.link == null && after.present()) {
                 return "Replaced buf.lock (a link to " + link + ") with a regular file.";
@@ -219,7 +226,7 @@ public class PinCommand implements Runnable {
             }
             try {
                 BufLockState current = read(path);
-                boolean separated = sharedFileKey != null && !sharedFileKey.equals(current.sharedFileKey);
+                boolean separated = lostHardLinkTo(current);
                 if (sameEntry(current) && Objects.equals(mode, current.mode) && !separated) {
                     return "buf.lock is unchanged.";
                 }

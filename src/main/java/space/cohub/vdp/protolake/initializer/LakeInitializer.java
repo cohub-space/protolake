@@ -11,6 +11,7 @@ import org.jboss.logging.Logger;
 import protolake.v1.Lake;
 import protolake.v1.LakeConfig;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -110,6 +111,7 @@ public class LakeInitializer {
             generateLakeYaml(lake);
 
             // Initialize Bazel workspace (also generates protolakew)
+            boolean creatingBufConfig = Files.notExists(lakePath.resolve("buf.yaml"), LinkOption.NOFOLLOW_LINKS);
             workspaceInitializer.initializeWorkspace(lake);
 
             // Create initial directory structure
@@ -118,7 +120,7 @@ public class LakeInitializer {
             // The lake's first buf.lock goes into its first commit: validation reads the
             // lock as written and never updates it.
             writingFirstBufLock = true;
-            bufLock.update(lakePath);
+            writeFirstBufLock(lakePath, creatingBufConfig);
             writingFirstBufLock = false;
 
             // Initial git commit
@@ -140,12 +142,24 @@ public class LakeInitializer {
             if (writingFirstBufLock) {
                 String cleanup = Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)
                         ? "The new lake directory was removed."
-                        : "Check " + lakePath + " for files left by this attempt.";
-                cause = "Could not resolve buf.yaml's deps to write the first buf.lock. " + cause + "\n" + cleanup
+                        : "Move " + lakePath + " aside before retrying so its remaining files are preserved.";
+                cause = "First buf.lock update failed. " + e + "\n" + cleanup
                         + " Retry lake creation after correcting the cause above, with access to the deps' registry"
                         + " (buf.build for the default deps).";
             }
             throw new IOException("Failed to initialize lake: " + cause, e);
+        }
+    }
+
+    private void writeFirstBufLock(Path lake, boolean creatingBufConfig) throws IOException {
+        // Buf 1.56 refuses an empty module. The first commit should contain only the lake's own files.
+        Path proto = Files.createTempFile(lake, "protolake_init_", ".proto");
+        try (Closeable cleanup = () -> Files.delete(proto)) {
+            String imports = creatingBufConfig
+                    ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
+                    : "";
+            Files.writeString(proto, "syntax = \"proto3\";\n" + imports, LinkOption.NOFOLLOW_LINKS);
+            bufLock.update(lake);
         }
     }
 
@@ -309,7 +323,7 @@ public class LakeInitializer {
     /**
      * Recursively deletes a directory.
      */
-    private void deleteDirectory(Path path) throws IOException {
+    void deleteDirectory(Path path) throws IOException {
         if (Files.exists(path)) {
             Files.walk(path)
                     .sorted((a, b) -> b.compareTo(a)) // Reverse order to delete files before directories

@@ -69,7 +69,7 @@ class PinCommandTest {
 
     private PinWrite write = PinWrite.COMPLETE;
     /** What the stand-in for buf dep update does in the directory it runs in. */
-    private enum BufWrite { PINNED, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
+    private enum BufWrite { PINNED, WRITE_THROUGH_LINK, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
 
     private BufWrite bufWrite = BufWrite.PINNED;
     private boolean firstRenderFails;
@@ -84,6 +84,7 @@ class PinCommandTest {
         root = Files.createDirectories(tmp.resolve("demo"));
         lock = root.resolve("maven_install.json");
         bufLock = root.resolve("buf.lock");
+        Files.writeString(root.resolve("demo.proto"), "syntax = \"proto3\";\n");
         Files.writeString(root.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\n");
         originalOut = System.out;
         originalErr = System.err;
@@ -117,6 +118,20 @@ class PinCommandTest {
                 "[protolake] Commit maven_install.json and buf.lock. Builds then check each download from the lake's"
                         + " @maven repository against its recorded SHA-256, and validate the protos against the"
                         + " module commits buf.lock pins.\n");
+    }
+
+    @Test
+    void pinInAnEmptyModuleNamesTheMissingProtoAndSucceedsAfterAddingOne() throws IOException {
+        Files.delete(root.resolve("demo.proto"));
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("Failure: Module \"path: \".\"\" had no .proto files");
+        assertThat(bufLock).doesNotExist();
+        assertThat(lock).doesNotExist();
+
+        Files.writeString(root.resolve("demo.proto"), "syntax = \"proto3\";\n");
+        assertThat(pin()).as(output()).isZero();
+        assertThat(bufLock).hasContent(BUF_PINNED);
+        assertThat(lock).hasContent(PINNED);
     }
 
     @Test
@@ -207,6 +222,26 @@ class PinCommandTest {
         assertThat(out.toString(StandardCharsets.UTF_8)).contains(
                 "Replaced buf.lock (a link to " + relative + ") with a regular file.",
                 "Commit maven_install.json and buf.lock.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void successReportsTheLostHardLinkEvenWithIdenticalBytes(boolean identical) throws IOException {
+        String original = identical ? BUF_PINNED : BUF_STALE;
+        Path other = Files.writeString(tmp.resolve("shared.lock"), original);
+        Files.createLink(bufLock, other);
+
+        assertThat(pin()).as(output()).isZero();
+        assertThat(Files.isSameFile(bufLock, other)).isFalse();
+        assertThat(Files.readString(other)).isEqualTo(original);
+        assertThat(Files.readString(bufLock)).isEqualTo(BUF_PINNED);
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertThat(stdout).contains("[protolake] buf.lock no longer shares the original hard link.");
+        if (identical) {
+            assertThat(stdout).contains("Commit maven_install.json.").doesNotContain("Rewrote buf.lock.");
+        } else {
+            assertThat(stdout).contains("Rewrote buf.lock.", "Commit maven_install.json and buf.lock.");
+        }
     }
 
     enum FailingStep { FIRST_RENDER, BUF_UPDATE, BUF_READ_BACK, BAZEL, MAVEN_READ_BACK }
@@ -334,7 +369,7 @@ class PinCommandTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void aBufLockThatIsALink_staysALink_andItsTargetIsPutBack(boolean relative) throws IOException {
+    void aReplacedBufLockLinkIsRestoredAndItsTargetIsUnchanged(boolean relative) throws IOException {
         Path target = Files.writeString(tmp.resolve("elsewhere.lock"), BUF_UNPARSEABLE);
         Path linkText = relative ? root.relativize(target) : target;
         Files.createSymbolicLink(bufLock, linkText);
@@ -347,6 +382,21 @@ class PinCommandTest {
         assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("cannot be parsed");
         assertThat(err.toString(StandardCharsets.UTF_8)).contains("[protolake] If buf rejected the contents of "
                 + bufLock + ", delete that file and run ./protolakew pin to regenerate it.");
+    }
+
+    @Test
+    void rollbackReportsWhenTheUpdateWroteThroughTheLink() throws IOException {
+        Path target = Files.writeString(tmp.resolve("elsewhere.lock"), BUF_STALE);
+        Path relative = root.relativize(target);
+        Files.createSymbolicLink(bufLock, relative);
+        bufWrite = BufWrite.WRITE_THROUGH_LINK;
+        write = PinWrite.PARTIAL_FAILURE;
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(Files.readSymbolicLink(bufLock)).isEqualTo(relative);
+        assertThat(Files.readString(target)).isEqualTo(BUF_PINNED);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("Restored buf.lock as a link to " + relative
+                + ", but its target's contents have changed.");
     }
 
     @Test
@@ -407,12 +457,14 @@ class PinCommandTest {
     }
 
     @ParameterizedTest(name = "buf.lock {0}")
-    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable"})
+    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable", "padded reference"})
     void validationsRefusal_followedAsPrinted_leavesALockTheCheckPasses(String state) throws IOException {
         switch (state) {
             case "lacking" -> Files.writeString(bufLock, "version: v1\ndeps: []\n");
             case "unparseable" -> Files.writeString(bufLock, BUF_UNPARSEABLE);
             case "unreadable" -> Files.createDirectory(bufLock);
+            case "padded reference" -> Files.writeString(root.resolve("buf.yaml"),
+                    "version: v1\ndeps: [\"\\u00a0" + GOOGLEAPIS + "\\u3000\"]\n");
             default -> { }
         }
         String refusal = BufLock.check(root).orElseThrow().refusal(true);
@@ -441,6 +493,18 @@ class PinCommandTest {
         assertThat(stderr).startsWith(first)
                 .containsSubsequence(first, "[protolake] maven_install.json is unchanged.", cleanup, RETRY);
         assertThat(lock).hasContent(STALE);
+    }
+
+    @Test
+    void failedRestoreOfAnExistingBufLockNamesItsOriginalKind() throws IOException {
+        Files.writeString(bufLock, BUF_STALE);
+        Files.setPosixFilePermissions(bufLock, PosixFilePermissions.fromString("rw-r-----"));
+        bufWrite = BufWrite.DIRECTORY_AND_FAIL;
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(err.toString(StandardCharsets.UTF_8)).containsSubsequence(
+                "buf dep update failed", "Could not put buf.lock back as it was before the pin at " + bufLock,
+                "Before the pin it was a regular file with mode 0640.", RETRY);
     }
 
     @ParameterizedTest
@@ -675,7 +739,9 @@ class PinCommandTest {
                 Path written = directory.resolve("buf.lock");
                 steps.add("buf dep update in " + directory + ", buf.lock "
                         + (Files.isRegularFile(written) ? Files.readString(written) : "absent"));
+                BufLocks.requireProto(directory);
                 switch (bufWrite) {
+                    case WRITE_THROUGH_LINK -> Files.writeString(written, BUF_PINNED);
                     case PINNED -> replaceBufLock(written, BUF_PINNED);
                     case EMPTY_LOCK -> replaceBufLock(written, "# Generated by buf. DO NOT EDIT.\nversion: v1\n");
                     case NOTHING -> { }

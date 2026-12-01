@@ -11,11 +11,14 @@ import space.cohub.vdp.protolake.initializer.CohubApiModule;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SecureDirectoryStream;
+import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -23,6 +26,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * How the lock check reads buf.yaml and buf.lock: every value it cannot read
@@ -71,7 +75,7 @@ class BufLockTest {
                 Arguments.of("a repeated key", CONFIG + "deps:\n  - x/y/z\n", "buf.yaml could not be parsed (line \u2026: Duplicate field 'deps' for"),
                 Arguments.of("a repeated dep", CONFIG + "  - " + GOOGLEAPIS + "\n", null),
                 Arguments.of("another letter case", "version: v1\ndeps:\n  - buf.build/GoogleAPIs/googleapis\n", "buf.lock does not pin buf.build/GoogleAPIs/googleapis, which buf.yaml declares"),
-                Arguments.of("a U+2028 in a quoted name", "version: v1\ndeps:\n  - \"" + GOOGLEAPIS + "\u2028\"\n", "buf.lock does not pin \"" + GOOGLEAPIS + "\\u2028\", which buf.yaml declares"),
+                Arguments.of("a U+2028 in a quoted name", "version: v1\ndeps:\n  - \"" + GOOGLEAPIS + "\u2028\"\n", null),
                 // SnakeYAML ends a plain scalar at U+2028, a YAML 1.1 line break.
                 Arguments.of("a U+2028 after a plain name", "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\u2028\n", null),
                 Arguments.of("an escaped lone surrogate", "version: v1\ndeps:\n  - \"buf.build/x/\\ud800\"\n", "buf.lock does not pin \"buf.build/x/\\ud800\", which buf.yaml declares"),
@@ -101,20 +105,36 @@ class BufLockTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void removingTheTrailingNonBreakingSpaceFixesTheDeclaredDep(boolean quoted) throws IOException {
-        String padded = GOOGLEAPIS + "\u00a0";
-        String config = ONE_DEP.replace(GOOGLEAPIS, quoted ? "\"" + padded + "\"" : padded);
-        write("buf.yaml", config);
+    @ValueSource(ints = {0x09, 0x0b, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+            0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000})
+    void paddedReferencesUseTheCleanLockName(int space) throws IOException {
+        String escaped = String.format("\\u%04x", space);
+        List<String> references = new ArrayList<>(List.of("\"" + escaped + GOOGLEAPIS + escaped + "\"",
+                "\"" + escaped + GOOGLEAPIS + ":main" + escaped + "\""));
+        if (Character.getType(space) == Character.SPACE_SEPARATOR) {
+            references.add((char) space + GOOGLEAPIS + (char) space);
+        }
+        for (String reference : references) {
+            write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, reference));
+            write("buf.lock", "version: v1\n");
+            var missing = BufLock.check(lake).orElseThrow();
+            assertThat(missing.cause()).isEqualTo("buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares");
+            assertThat(missing.refusal(true)).contains("run ./protolakew pin in the lake");
+
+            assertThat(update(new ArrayList<>(), LOCK, null).update(lake)).containsExactly(GOOGLEAPIS);
+            assertThat(BufLock.check(lake)).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\\u200b", "\\ufeff"})
+    void zeroWidthCharactersAndInteriorSpacesRemainPartOfTheName(String escaped) throws IOException {
         write("buf.lock", LOCK);
-
-        BufLock.Problem problem = BufLock.check(lake).orElseThrow();
-        assertThat(problem.file()).isEqualTo("buf.yaml");
-        assertThat(problem.refusal(true)).contains("deps entry 1", GOOGLEAPIS + "\\u00a0",
-                "remove the trailing non-breaking space").doesNotContain("protolakew pin");
-
-        write("buf.yaml", config.replace(padded, GOOGLEAPIS));
-        assertThat(BufLock.check(lake)).isEmpty();
+        for (String name : List.of(escaped + GOOGLEAPIS, GOOGLEAPIS + escaped,
+                GOOGLEAPIS.replace("googleapis/", "google\\u2003apis/"))) {
+            write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, "\"" + name + "\""));
+            assertThat(BufLock.check(lake).orElseThrow().cause()).contains("buf.lock does not pin \"" + name + "\"");
+        }
     }
 
     static Stream<Arguments> locks() {
@@ -181,14 +201,57 @@ class BufLockTest {
     @Test
     void check_aBufYamlOrBufLockThatCannotBeRead_isRefusedWithTheCause() throws IOException {
         Files.createDirectory(lake.resolve("buf.yaml"));
-        IOException yamlCause = readFailure(lake.resolve("buf.yaml"));
-        assertCause(BufLock.check(lake), "buf.yaml could not be read (" + yamlCause + ")");
+        String kind = "java.io.IOException: expected a regular file or a link to one";
+        assertCause(BufLock.check(lake), "buf.yaml could not be read (" + kind + "); supply a readable buf.yaml");
 
         Files.delete(lake.resolve("buf.yaml"));
         write("buf.yaml", ONE_DEP);
         Files.createDirectory(lake.resolve("buf.lock"));
-        IOException lockCause = readFailure(lake.resolve("buf.lock"));
-        assertCause(BufLock.check(lake), "buf.lock could not be read (" + lockCause + "); make it a readable file or remove it");
+        assertCause(BufLock.check(lake), "buf.lock could not be read (" + kind + "); make it a readable file or remove it");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"buf.yaml", "buf.lock"})
+    void aFifoIsRefusedBeforeReadingAndCanBeReplaced(String name) throws Exception {
+        write("buf.yaml", ONE_DEP);
+        write("buf.lock", LOCK);
+        Path fifo = lake.resolve(name);
+        Files.delete(fifo);
+        assertThat(new ProcessBuilder("mkfifo", fifo.toString()).start().waitFor()).isZero();
+
+        // Opening both ends lets a regressed reader unblock when the timeout closes this handle.
+        try (var bothEnds = FileChannel.open(fifo, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                var problem = BufLock.check(lake).orElseThrow();
+                assertThat(problem.file()).isEqualTo(name);
+                assertThat(problem.refusal(true)).contains(name + " could not be read", "regular file or a link to one",
+                        name.equals("buf.yaml") ? "supply a readable buf.yaml" : "make it a readable file or remove it");
+            });
+        }
+        Files.delete(fifo);
+        write(name, name.equals("buf.yaml") ? ONE_DEP : LOCK);
+        assertThat(BufLock.check(lake)).isEmpty();
+    }
+
+    @Test
+    void validationChecksTheTargetOfALockLinkEvenWithoutDeps() throws IOException {
+        write("buf.yaml", "version: v1\n");
+        Path link = lake.resolve("buf.lock");
+        Files.createSymbolicLink(link, tmp.resolve("saved.lock"));
+        assertCause(BufLock.check(lake), "buf.lock could not be read (java.io.IOException: dangling symbolic link");
+        assertThat(BufLock.check(lake).orElseThrow().refusal(true))
+                .endsWith("buf.yaml declares no deps. Move buf.lock aside, then build or validate again.")
+                .doesNotContain("protolakew pin");
+        Path saved = Files.move(link, lake.resolve("previous.lock"));
+        assertThat(BufLock.check(lake)).isEmpty();
+        Files.move(saved, link);
+        Files.createDirectory(tmp.resolve("saved.lock"));
+        assertCause(BufLock.check(lake), "buf.lock could not be read (java.io.IOException: expected a regular file");
+        Files.delete(tmp.resolve("saved.lock"));
+        Files.writeString(tmp.resolve("saved.lock"), LOCK);
+        assertThat(BufLock.check(lake)).isEmpty();
+        write("buf.yaml", ONE_DEP);
+        assertThat(BufLock.check(lake)).isEmpty();
     }
 
     @Test
@@ -368,15 +431,6 @@ class BufLockTest {
                 assertThat(p.cause()).containsSubsequence(parts);
             }
         });
-    }
-
-    private static IOException readFailure(Path path) {
-        try {
-            Files.readAllBytes(path);
-        } catch (IOException e) {
-            return e;
-        }
-        throw new AssertionError(path + " was readable");
     }
 
     private void write(String path, String content) throws IOException {

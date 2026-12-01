@@ -97,7 +97,7 @@ class WorkspaceInitializerMavenLockTest {
             assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", ""));
             assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
                     "Lake demo: its Maven artifacts resolve without hashes, as the lake root has no maven_install.json."
-                            + " Run ./protolakew pin and commit maven_install.json.");
+                            + " Run ./protolakew pin and commit the lock changes it lists.");
         }
     }
 

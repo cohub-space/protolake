@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,8 +46,8 @@ import java.util.Set;
  *       Buf 1.56 can build a module with unused deps and no lock. Transitive entries
  *       are buf dep update's to write;</li>
  *   <li>a dep's {@code :<ref>} is not compared with its locked commit;</li>
- *   <li>names are case-sensitive. A trailing non-breaking space in a buf.yaml dep is
- *       refused with the edit needed to remove it;</li>
+ *   <li>names are case-sensitive. The check trims Unicode White_Space from both ends of a
+ *       declared reference before removing its ref. Lock names are compared as written;</li>
  *   <li>module names in lock entries must be strings. For example, buf accepts an
  *       unquoted numeric repository such as {@code 123};</li>
  *   <li>the check compares names only. Buf rejects a v1 lock entry missing its commit,
@@ -56,6 +57,7 @@ import java.util.Set;
  *   <li>a YAML alias, a merge key ({@code <<}) or a second document is refused;</li>
  *   <li>a buf.yaml with no deps needs no lock for this check. Buf still reads an existing
  *       lock and rejects malformed content;</li>
+ *   <li>both inputs, when present, must be regular files or links to regular files;</li>
  *   <li>only the root's buf.yaml and buf.lock are read: a buf workspace
  *       (buf.work.yaml), which protolake does not render, gets
  *       {@link #WORKSPACE_WARNING}.</li>
@@ -85,7 +87,10 @@ public class BufLock {
     CohubApiModule cohubApiModule;
 
     /** What the check found: the file at fault and the cause, worded for the person who reads it. */
-    public record Problem(String file, String cause) {
+    public record Problem(String file, String cause, boolean lockRequired) {
+        public Problem(String file, String cause) {
+            this(file, cause, LOCK_FILE.equals(file));
+        }
 
         /**
          * The refusal validation reports: the cause, then what protolake does
@@ -98,6 +103,9 @@ public class BufLock {
             if (!LOCK_FILE.equals(file)) {
                 return cause + ". protolake reads buf.yaml's deps to check that buf.lock pins each one:"
                         + " correct buf.yaml, then build or validate again.";
+            }
+            if (!lockRequired) {
+                return cause + ". buf.yaml declares no deps. Move buf.lock aside, then build or validate again.";
             }
             return cause + ". protolake builds against the lake's buf.lock as written and never updates it during"
                     + " a build: run ./protolakew pin in the lake"
@@ -162,22 +170,29 @@ public class BufLock {
     private static Inspection inspect(Path lake) {
         Set<String> deps;
         try {
-            deps = declaredDeps(parse(Files.readAllBytes(lake.resolve(CONFIG_FILE))));
+            deps = declaredDeps(parse(Files.readAllBytes(regularFile(lake.resolve(CONFIG_FILE)))));
         } catch (FormatException e) {
             return refused(CONFIG_FILE, "buf.yaml could not be parsed (" + e.getMessage() + ")");
         } catch (IOException e) {
-            return refused(CONFIG_FILE, "buf.yaml could not be read (" + e + ")");
-        }
-        if (deps.isEmpty()) {
-            return new Inspection(deps, null);
+            return refused(CONFIG_FILE, "buf.yaml could not be read (" + e
+                    + "); supply a readable buf.yaml or a link to one");
         }
         byte[] content;
         try {
-            content = Files.readAllBytes(lake.resolve(LOCK_FILE));
+            Path lock = regularFile(lake.resolve(LOCK_FILE));
+            if (deps.isEmpty()) {
+                return new Inspection(deps, null);
+            }
+            content = Files.readAllBytes(lock);
         } catch (NoSuchFileException e) {
-            return refused(LOCK_FILE, "buf.lock is missing, and buf.yaml declares " + names(deps));
+            return deps.isEmpty() ? new Inspection(deps, null)
+                    : refused(LOCK_FILE, "buf.lock is missing, and buf.yaml declares " + names(deps));
         } catch (IOException e) {
-            return refused(LOCK_FILE, "buf.lock could not be read (" + e + "); make it a readable file or remove it");
+            String cause = "buf.lock could not be read (" + e + ")";
+            if (deps.isEmpty()) {
+                return new Inspection(deps, new Problem(LOCK_FILE, cause, false));
+            }
+            return refused(LOCK_FILE, cause + "; make it a readable file or remove it");
         }
         Set<String> locked;
         try {
@@ -190,6 +205,20 @@ public class BufLock {
             return new Inspection(deps, null);
         }
         return refused(LOCK_FILE, "buf.lock does not pin " + names(missing) + ", which buf.yaml declares");
+    }
+
+    private static Path regularFile(Path file) throws IOException {
+        try {
+            if (!Files.readAttributes(file, BasicFileAttributes.class).isRegularFile()) {
+                throw new IOException("expected a regular file or a link to one");
+            }
+        } catch (NoSuchFileException e) {
+            if (Files.isSymbolicLink(file)) {
+                throw new IOException("dangling symbolic link to " + Files.readSymbolicLink(file), e);
+            }
+            throw e;
+        }
+        return file;
     }
 
     private static Inspection refused(String file, String cause) {
@@ -205,15 +234,27 @@ public class BufLock {
             if (!dep.isTextual()) {
                 throw new FormatException("deps entry " + (i + 1) + " is " + describe(dep) + ", not a module name");
             }
-            String module = dep.textValue();
-            if (module.endsWith("\u00a0")) {
-                throw new FormatException("deps entry " + (i + 1) + " is " + printable(module)
-                        + "; remove the trailing non-breaking space from the module reference");
-            }
+            String module = trimReference(dep.textValue());
             int ref = module.indexOf(':');
             deps.add(ref < 0 ? module : module.substring(0, ref));
         }
         return deps;
+    }
+
+    private static String trimReference(String reference) {
+        int start = 0;
+        int end = reference.length();
+        while (start < end && isReferenceSpace(reference.charAt(start))) {
+            start++;
+        }
+        while (end > start && isReferenceSpace(reference.charAt(end - 1))) {
+            end--;
+        }
+        return reference.substring(start, end);
+    }
+
+    private static boolean isReferenceSpace(char c) {
+        return Character.isSpaceChar(c) || (c >= '\t' && c <= '\r') || c == '\u0085';
     }
 
     /** The module names a buf.lock pins. */

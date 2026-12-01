@@ -155,7 +155,7 @@ public class WorkspaceInitializer {
         context.put("maven_lock_file", mavenLocked);
         if (!mavenLocked) {
             LOG.warnf("Lake %s: its Maven artifacts resolve without hashes, as the lake root has no %s. "
-                    + "Run ./protolakew pin and commit %s.", lakeName, MAVEN_LOCK_FILE, MAVEN_LOCK_FILE);
+                    + "Run ./protolakew pin and commit the lock changes it lists.", lakeName, MAVEN_LOCK_FILE);
         }
         Path modulePath = lakePath.resolve("MODULE.bazel");
         templateEngine.renderToFile("bazel/MODULE.bazel.tmpl", context, modulePath);
