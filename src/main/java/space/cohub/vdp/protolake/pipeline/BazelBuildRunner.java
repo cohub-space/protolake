@@ -561,7 +561,8 @@ public class BazelBuildRunner {
      * configuration, so a build without the main build's values would discard it.
      * An invocation that {@code builds} logs the selection line when it passes a
      * project-cache configuration, so the job log shows the effective configuration and whether the
-     * selected bucket matched the rendered file.
+     * selected bucket matched the rendered file or, for a selection naming no bucket, that the file
+     * is used unchecked.
      */
     private List<String> sharedOptions(Path lakeRoot, Map<String, String> actionEnvs, boolean builds) {
         List<String> args = new ArrayList<>();

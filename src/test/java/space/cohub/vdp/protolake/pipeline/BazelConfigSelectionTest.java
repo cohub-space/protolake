@@ -294,7 +294,7 @@ class BazelConfigSelectionTest {
             assertThat(result.warnings()).as(token).singleElement().asString()
                     .contains(token + " is set").contains("passing cohub-cache, which only reads")
                     .contains("A job that writes the cache sets no registry token");
-            // The line names the configuration actually passed, still for the file's bucket.
+            // The line names the configuration actually passed and reports the match.
             assertThat(result.line()).as(token).isEqualTo(line(WRITE, READ, MATCH));
             assertThat(String.join("\n", result.options()) + String.join("\n", result.warnings()) + result.line())
                     .doesNotContain(MARKER);

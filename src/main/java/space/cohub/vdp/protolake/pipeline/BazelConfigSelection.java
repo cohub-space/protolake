@@ -90,7 +90,8 @@ final class BazelConfigSelection {
     /**
      * The options to pass to Bazel, the warnings to show, and the selection line a build logs when
      * the options pass a project-cache configuration (null otherwise). A matched bucket's address
-     * goes to Bazel. The warnings and selection line describe the two sources without their bucket values.
+     * goes to Bazel. The project-cache warnings and the selection line describe the two sources without
+     * their bucket values.
      */
     record Result(List<String> options, List<String> warnings, String line) {
 
