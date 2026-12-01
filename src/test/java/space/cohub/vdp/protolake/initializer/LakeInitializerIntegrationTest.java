@@ -22,6 +22,7 @@ import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.when;
 
 /**
  * Integration tests for LakeInitializer.
@@ -71,6 +72,32 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
         basePath = expectedBasePath;
     }
     
+    @Test
+    void existingModuleSurvivesFailedCreationAndRetryWithRealRenderingAndGit() throws IOException {
+        Path path = Files.createDirectories(basePath.resolve("adopt-lake"));
+        Path api = Files.createDirectory(path.resolve("api"));
+        String config = "version: v2\nmodules:\n  - path: api\n";
+        Files.writeString(path.resolve("buf.yaml"), config);
+        Files.writeString(api.resolve("notes.txt"), "original bytes");
+        when(bufLock.update(path)).thenThrow(new IOException("simulated registry refusal"))
+                .thenReturn(java.util.Set.of());
+
+        assertThatThrownBy(() -> lakeInitializer.initializeLake("adopt-lake", "", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageContaining("simulated registry refusal");
+        try (var entries = Files.list(path)) {
+            assertThat(entries.map(p -> p.getFileName().toString()).toList())
+                    .containsExactlyInAnyOrder("buf.yaml", "api");
+        }
+        assertThat(Files.readString(api.resolve("notes.txt"))).isEqualTo("original bytes");
+        assertThat(Files.readString(path.resolve("buf.yaml"))).isEqualTo(config);
+        lakeInitializer.initializeLake("adopt-lake", "", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(gitCommand.revParse(path, "HEAD")).isPresent();
+        assertThat(gitCommand.isClean(path)).isTrue();
+        try (var files = Files.list(api)) {
+            assertThat(files.toList()).containsExactly(api.resolve("notes.txt"));
+        }
+    }
+
     @Test
     void testInitializeLakeWithDefaults() throws IOException {
         // Create a simple lake with minimal configuration

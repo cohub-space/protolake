@@ -47,7 +47,8 @@ import java.util.Set;
  *       are buf dep update's to write;</li>
  *   <li>a dep's {@code :<ref>} is not compared with its locked commit;</li>
  *   <li>names are case-sensitive. The check trims Unicode White_Space from both ends of a
- *       declared reference before removing its ref. Lock names are compared as written;</li>
+ *       declared reference before removing its ref. A leading U+200B or U+FEFF in the
+ *       registry hostname is refused. Lock names are compared as written;</li>
  *   <li>module names in lock entries must be strings. For example, buf accepts an
  *       unquoted numeric repository such as {@code 123};</li>
  *   <li>the check compares names only. Buf rejects a v1 lock entry missing its commit,
@@ -147,11 +148,58 @@ public class BufLock {
 
     /**
      * Whether the lake root's buf.lock pins every dep its buf.yaml declares:
-     * empty when it does, or when buf.yaml declares none; otherwise the
-     * problem reading the configuration or checking a required lock.
+     * empty when it does. With no declared deps a missing lock passes, and a
+     * present lock must resolve to a regular file. Buf checks its contents.
      */
     public static Optional<Problem> check(Path lake) {
         return Optional.ofNullable(inspect(lake).problem());
+    }
+
+    /**
+     * Finds module directories that can hold the temporary inputs for the first lock.
+     * A configuration that restricts input paths needs its own sources for the update.
+     */
+    public static List<Path> firstLockModuleRoots(Path lake) throws IOException {
+        String remedy = " Add a .proto file in each configured module's included paths, then retry creation.";
+        if (Files.exists(lake.resolve(WORKSPACE_FILE))) {
+            throw new IOException("Lake creation cannot place a temporary proto for " + WORKSPACE_FILE
+                    + ". Initialize a separate lake with the default layout, then copy your workspace and sources"
+                    + " into it and run ./protolakew pin.");
+        }
+        JsonNode config;
+        try {
+            config = parse(Files.readAllBytes(regularFile(lake.resolve(CONFIG_FILE))));
+        } catch (FormatException e) {
+            throw new IOException("Correct buf.yaml before lake creation: " + e.getMessage(), e);
+        }
+        if (config == null) {
+            return List.of(lake);
+        }
+        JsonNode modules = config.path("modules");
+        if (config.path("build").has("roots") || config.path("build").has("excludes")) {
+            return List.of();
+        }
+        if (modules.isMissingNode()) {
+            return List.of(lake);
+        }
+        if (!modules.isArray() || modules.isEmpty()) {
+            throw new IOException("Expected a nonempty modules list in buf.yaml. Correct the module paths and retry.");
+        }
+        List<Path> roots = new ArrayList<>();
+        for (JsonNode module : modules) {
+            if (module.has("includes") || module.has("excludes")) {
+                return List.of();
+            }
+            String path = module.path("path").asText("");
+            Path root = lake.resolve(path).normalize();
+            if (path.isBlank() || !root.startsWith(lake) || !Files.isDirectory(root)
+                    || !root.toRealPath().startsWith(lake.toRealPath())) {
+                throw new IOException("Cannot place a temporary proto in buf.yaml module path "
+                        + printable(path) + ". Supply an existing module directory within the lake." + remedy);
+            }
+            roots.add(root);
+        }
+        return roots;
     }
 
     /** Whether content parses as a buf.lock the check reads (v1 or v2), whatever it pins. */
@@ -176,6 +224,13 @@ public class BufLock {
         } catch (IOException e) {
             return refused(CONFIG_FILE, "buf.yaml could not be read (" + e
                     + "); supply a readable buf.yaml or a link to one");
+        }
+        for (String module : deps) {
+            if (module.startsWith("\u200b") || module.startsWith("\ufeff")) {
+                String escaped = String.format("\\u%04x", (int) module.charAt(0));
+                return refused(CONFIG_FILE, printable(module) + " has an invalid registry hostname: remove "
+                        + escaped + " from the beginning of the hostname in buf.yaml");
+            }
         }
         byte[] content;
         try {
