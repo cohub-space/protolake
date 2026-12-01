@@ -130,10 +130,36 @@ class BufLockTest {
     @ValueSource(strings = {"\\u200b", "\\ufeff"})
     void zeroWidthCharactersAndInteriorSpacesRemainPartOfTheName(String escaped) throws IOException {
         write("buf.lock", LOCK);
-        for (String name : List.of(escaped + GOOGLEAPIS, GOOGLEAPIS + escaped,
+        for (String name : List.of(GOOGLEAPIS + escaped,
                 GOOGLEAPIS.replace("googleapis/", "google\\u2003apis/"))) {
             write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, "\"" + name + "\""));
             assertThat(BufLock.check(lake).orElseThrow().cause()).contains("buf.lock does not pin \"" + name + "\"");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0x200b, 0xfeff})
+    void removingLeadingZeroWidthCharacterRepairsInvalidRegistry(int code) throws IOException {
+        char mark = (char) code;
+        String escaped = String.format("\\u%04x", code);
+        for (boolean quoted : List.of(false, true)) {
+            for (boolean both : List.of(false, true)) {
+                String name = mark + GOOGLEAPIS + (both ? mark : "");
+                String value = quoted ? "\"" + name.replace(String.valueOf(mark), escaped) + "\"" : name;
+                write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, value));
+                write("buf.lock", LOCK);
+                var problem = BufLock.check(lake).orElseThrow();
+                assertThat(problem.file()).isEqualTo("buf.yaml");
+                assertThat(problem.refusal(true)).contains("invalid registry hostname", "remove " + escaped)
+                        .doesNotContain("protolakew pin");
+                String repaired = name.substring(1);
+                write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, "\"" + repaired + "\""));
+                if (both) {
+                    assertThat(BufLock.check(lake).orElseThrow().file()).isEqualTo("buf.lock");
+                } else {
+                    assertThat(BufLock.check(lake)).isEmpty();
+                }
+            }
         }
     }
 

@@ -31,14 +31,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class LakeInitializerBufLockTest {
 
     private static final String UPDATE_FAILURE = "Failed to initialize lake: First buf.lock update failed. "
-            + "java.io.IOException: buf dep update failed with exit code 1: Failure: could not reach buf.build\n";
+            + "java.io.IOException: buf dep update failed with exit code 1: Failure: could not reach buf.build\n"
+            + "If the registry was unavailable, restore access to the deps' registry (buf.build for the default deps).\n";
     private static final String FIRST_LOCK = "version: v1\ndeps:\n"
             + "  - remote: buf.build\n    owner: googleapis\n    repository: googleapis\n"
             + "    commit: c17df5b2beca46928cc87d5656bd5343\n"
             + "  - remote: buf.build\n    owner: bufbuild\n    repository: protovalidate\n"
             + "    commit: 511051f7f4374c3ca873b53ae68a9288\n";
-    private static final String RETRY = " Retry lake creation after correcting the cause above, with access to"
-            + " the deps' registry (buf.build for the default deps).";
+    private static final String RETRY = " Retry lake creation after correcting the cause above.";
 
     @TempDir
     Path base;
@@ -51,6 +51,7 @@ class LakeInitializerBufLockTest {
     private String gitFailure;
     private String expectedLock = FIRST_LOCK;
     private String updateProto;
+    private String module = ".";
 
     @Test
     void creationRunsOneUpdate_afterBufYaml_beforeTheFirstCommit_whichHoldsBufLock() throws IOException {
@@ -82,6 +83,53 @@ class LakeInitializerBufLockTest {
     }
 
     @Test
+    void failedUpdatePreservesAnExistingNestedModuleAndCanBeRetried() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        module = "api";
+        Path api = Files.createDirectory(lake.resolve(module));
+        String config = "version: v2\nmodules:\n  - path: api\n";
+        Files.writeString(lake.resolve("buf.yaml"), config);
+        Files.writeString(api.resolve("notes"), "keep these bytes");
+        expectedLock = "version: v2\n";
+        updateFails = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageContaining("First buf.lock update failed").hasMessageContaining("Original files remain");
+        assertThat(lake.resolve("lake.yaml")).doesNotExist();
+        assertThat(Files.readString(lake.resolve("buf.yaml"))).isEqualTo(config);
+        assertThat(Files.readString(api.resolve("notes"))).isEqualTo("keep these bytes");
+        assertNoProto(lake);
+        updateFails = false;
+        initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(steps).contains("git commit Initialize ProtoLake: demo");
+        assertThat(Files.readString(api.resolve("notes"))).isEqualTo("keep these bytes");
+    }
+
+    @Test
+    void existingGeneratedDestinationIsPreservedBeforeRendering() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        Files.writeString(lake.resolve("README.md"), "my readme");
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageContaining("README.md").hasMessageContaining("Move this entry aside");
+        assertThat(steps).isEmpty();
+        assertThat(Files.readString(lake.resolve("README.md"))).isEqualTo("my readme");
+        assertThat(lake.resolve("lake.yaml")).doesNotExist();
+    }
+
+    @Test
+    void filteredModuleAsksForAnIncludedSourceAndPreservesExcludedSources() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        module = "api/included";
+        Files.createDirectories(lake.resolve(module));
+        Files.writeString(lake.resolve("buf.yaml"), "version: v2\nmodules:\n  - path: api\n    includes: [api/included]\n");
+        Path excluded = lake.resolve("outside.proto");
+        Files.writeString(excluded, "syntax = \"proto3\";");
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageContaining("had no .proto files").hasMessageContaining("included module path");
+        assertThat(Files.readString(excluded)).isEqualTo("syntax = \"proto3\";");
+        assertThat(lake.resolve("lake.yaml")).doesNotExist();
+    }
+
+    @Test
     void aFailedUpdate_failsTheCreationWithBufsOutput_andRemovesTheLake() throws IOException {
         updateFails = true;
 
@@ -110,8 +158,8 @@ class LakeInitializerBufLockTest {
                 failure.isInstanceOf(IOException.class)
                         .hasMessage(UPDATE_FAILURE + "The new lake directory was removed." + RETRY);
             } else {
-                failure.isInstanceOf(IOException.class).hasMessage(
-                        UPDATE_FAILURE + "Move " + lake + " aside before retrying so its remaining files are preserved." + RETRY);
+                failure.isInstanceOf(IOException.class).hasMessageStartingWith(UPDATE_FAILURE)
+                        .hasMessageContaining("Move " + lake + " aside before retrying");
             }
             assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
         } finally {
@@ -127,8 +175,9 @@ class LakeInitializerBufLockTest {
         Path lake = base.resolve("demo");
         updateFails = cleanupFails = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
-                .hasMessage(UPDATE_FAILURE + "Move " + lake
-                        + " aside before retrying so its remaining files are preserved." + RETRY);
+                .hasMessageStartingWith(UPDATE_FAILURE)
+                .hasMessageContaining("Cleanup failed: cleanup failed")
+                .hasMessageEndingWith("Move " + lake + " aside before retrying so its remaining files are preserved." + RETRY);
         assertThat(lake.resolve("lake.yaml")).isRegularFile();
         assertNoProto(lake);
         Path saved = Files.move(lake, base.resolve("saved"));
@@ -143,11 +192,30 @@ class LakeInitializerBufLockTest {
         keepTempEntry = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
                 .isInstanceOf(IOException.class)
-                .hasMessageStartingWith("Failed to initialize lake: First buf.lock update failed. "
-                        + "java.nio.file.DirectoryNotEmptyException: ")
+                .hasMessageStartingWith("Failed to initialize lake: Could not remove temporary proto ")
+                .hasMessageContaining("java.nio.file.DirectoryNotEmptyException")
                 .hasMessageEndingWith("The new lake directory was removed." + RETRY);
         assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
         assertThat(base.resolve("demo")).doesNotExist();
+    }
+
+    @Test
+    void combinedFailuresShowBufThenTemporaryAndLakeCleanup() {
+        updateFails = keepTempEntry = cleanupFails = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageStartingWith(UPDATE_FAILURE)
+                .hasMessageContaining("Cleanup failed: Could not remove temporary proto " + base.resolve("demo/protolake_init_"))
+                .hasMessageContaining("Cleanup failed: cleanup failed")
+                .hasMessageContaining("Move " + base.resolve("demo") + " aside");
+    }
+
+    @Test
+    void failedGitCommitReportsRemainingLakeWhenRollbackFails() {
+        gitFailure = "commit";
+        cleanupFails = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageStartingWith("Failed to initialize lake: git commit failed")
+                .hasMessageContaining("Move " + base.resolve("demo") + " aside");
     }
 
     @ParameterizedTest
@@ -229,8 +297,8 @@ class LakeInitializerBufLockTest {
         initializer.bufLock = BufLocks.with(new BufCommand() {
             @Override
             public void depUpdate(Path lake) throws IOException {
-                BufLocks.requireProto(lake);
-                try (var protos = Files.newDirectoryStream(lake, "*.proto")) {
+                BufLocks.requireProto(lake.resolve(module));
+                try (var protos = Files.newDirectoryStream(lake.resolve(module), "*.proto")) {
                     Path proto = protos.iterator().next();
                     updateProto = Files.readString(proto);
                     if (keepTempEntry) {

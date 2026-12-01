@@ -11,14 +11,16 @@ import org.jboss.logging.Logger;
 import protolake.v1.Lake;
 import protolake.v1.LakeConfig;
 
-import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -32,6 +34,11 @@ import java.util.Map;
 @ApplicationScoped
 public class LakeInitializer {
     private static final Logger LOG = Logger.getLogger(LakeInitializer.class);
+    // Those roots may be written or traversed by git init, workspace rendering and the first lock update.
+    private static final List<String> CREATION_OUTPUTS = List.of(".git", "MODULE.bazel", "BUILD.bazel",
+            ".bazelrc", ".bazelrc.remote-cache", "tools", "package.json", "pnpm-lock.yaml", "protolakew",
+            "buf.gen.yaml", "buf.lock", "release-please-config.json", ".release-please-manifest.json", ".github",
+            "bundles", "common", "README.md");
 
     @ConfigProperty(name = "protolake.storage.base-path", defaultValue = "/var/protolake/lakes")
     String basePath;
@@ -95,10 +102,33 @@ public class LakeInitializer {
         // Calculate lake path using the util method
         Path lakePath = LakeUtil.getLocalPath(lake, basePath);
         
-        if (Files.exists(lakePath.resolve("lake.yaml"))) {
+        if (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalStateException("Lake already initialized at: " + lakePath);
         }
-        Files.createDirectories(lakePath);
+        Files.createDirectories(lakePath.getParent());
+        boolean existing;
+        try {
+            Files.createDirectory(lakePath);
+            existing = false;
+        } catch (FileAlreadyExistsException e) {
+            if (!Files.isDirectory(lakePath, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Expected a directory at " + lakePath + ". Move the existing entry aside and retry.", e);
+            }
+            existing = true;
+        }
+        boolean creatingBufConfig = Files.notExists(lakePath.resolve("buf.yaml"), LinkOption.NOFOLLOW_LINKS);
+        if (existing) {
+            for (String output : CREATION_OUTPUTS) {
+                Path entry = lakePath.resolve(output);
+                if (!Files.notExists(entry, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Lake creation would write into " + entry
+                            + ". Move this entry aside and retry, or initialize a separate lake.");
+                }
+            }
+        }
+        List<Path> roots = creatingBufConfig ? List.of(lakePath) : BufLock.firstLockModuleRoots(lakePath);
+        // Reserve this lake before any renderer or git operation can write to it.
+        Files.createFile(lakePath.resolve("lake.yaml"));
 
         boolean writingFirstBufLock = false;
         try {
@@ -111,7 +141,6 @@ public class LakeInitializer {
             generateLakeYaml(lake);
 
             // Initialize Bazel workspace (also generates protolakew)
-            boolean creatingBufConfig = Files.notExists(lakePath.resolve("buf.yaml"), LinkOption.NOFOLLOW_LINKS);
             workspaceInitializer.initializeWorkspace(lake);
 
             // Create initial directory structure
@@ -120,7 +149,7 @@ public class LakeInitializer {
             // The lake's first buf.lock goes into its first commit: validation reads the
             // lock as written and never updates it.
             writingFirstBufLock = true;
-            writeFirstBufLock(lakePath, creatingBufConfig);
+            writeFirstBufLock(lakePath, creatingBufConfig, roots);
             writingFirstBufLock = false;
 
             // Initial git commit
@@ -134,32 +163,86 @@ public class LakeInitializer {
             // Cleanup on failure
             LOG.errorf(e, "Failed to initialize lake: %s. Cleaning up.", name);
             try {
-                deleteDirectory(lakePath);
+                if (existing) {
+                    for (String output : CREATION_OUTPUTS) {
+                        deleteDirectory(lakePath.resolve(output));
+                    }
+                    if (creatingBufConfig) {
+                        Files.deleteIfExists(lakePath.resolve("buf.yaml"));
+                    }
+                    Files.deleteIfExists(lakePath.resolve("lake.yaml"));
+                } else {
+                    deleteDirectory(lakePath);
+                }
             } catch (Exception ex) {
+                e.addSuppressed(ex);
                 LOG.errorf(ex, "Failed to cleanup after initialization failure");
             }
             String cause = e.getMessage();
+            for (Throwable cleanup : e.getSuppressed()) {
+                cause += "\nCleanup failed: " + cleanup.getMessage();
+            }
             if (writingFirstBufLock) {
-                String cleanup = Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)
-                        ? "The new lake directory was removed."
-                        : "Move " + lakePath + " aside before retrying so its remaining files are preserved.";
-                cause = "First buf.lock update failed. " + e + "\n" + cleanup
-                        + " Retry lake creation after correcting the cause above, with access to the deps' registry"
-                        + " (buf.build for the default deps).";
+                if (existing) {
+                    cause += "\nOriginal files remain at " + lakePath + ".";
+                } else if (Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)) {
+                    cause += "\nThe new lake directory was removed.";
+                }
+            }
+            if (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)
+                    || (!existing && Files.exists(lakePath, LinkOption.NOFOLLOW_LINKS))) {
+                cause += "\nMove " + lakePath + " aside before retrying so its remaining files are preserved.";
+            }
+            if (writingFirstBufLock) {
+                cause += " Retry lake creation after correcting the cause above.";
             }
             throw new IOException("Failed to initialize lake: " + cause, e);
         }
     }
 
-    private void writeFirstBufLock(Path lake, boolean creatingBufConfig) throws IOException {
-        // Buf 1.56 refuses an empty module. The first commit should contain only the lake's own files.
-        Path proto = Files.createTempFile(lake, "protolake_init_", ".proto");
-        try (Closeable cleanup = () -> Files.delete(proto)) {
-            String imports = creatingBufConfig
-                    ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
-                    : "";
-            Files.writeString(proto, "syntax = \"proto3\";\n" + imports, LinkOption.NOFOLLOW_LINKS);
-            bufLock.update(lake);
+    private void writeFirstBufLock(Path lake, boolean creatingBufConfig, List<Path> roots) throws IOException {
+        List<Path> protos = new ArrayList<>();
+        Exception failure = null;
+        try {
+            for (Path root : roots) {
+                Path proto = Files.createTempFile(root, "protolake_init_", ".proto");
+                protos.add(proto);
+                String imports = creatingBufConfig
+                        ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
+                        : "";
+                Files.writeString(proto, "syntax = \"proto3\";\n" + imports, LinkOption.NOFOLLOW_LINKS);
+            }
+            try {
+                bufLock.update(lake);
+            } catch (IOException e) {
+                String help = roots.isEmpty() ? " This buf.yaml restricts module inputs. For an empty module,"
+                        + " add a .proto file under an included module path." : "";
+                throw new IOException("First buf.lock update failed. " + e + help
+                        + "\nIf the registry was unavailable, restore access to the deps' registry"
+                        + " (buf.build for the default deps).", e);
+            }
+        } catch (IOException | RuntimeException e) {
+            failure = e;
+            throw e;
+        } finally {
+            IOException cleanup = null;
+            for (Path proto : protos) {
+                try {
+                    Files.delete(proto);
+                } catch (IOException e) {
+                    IOException problem = new IOException("Could not remove temporary proto " + proto + ": " + e, e);
+                    if (failure != null) {
+                        failure.addSuppressed(problem);
+                    } else if (cleanup == null) {
+                        cleanup = problem;
+                    } else {
+                        cleanup.addSuppressed(problem);
+                    }
+                }
+            }
+            if (cleanup != null) {
+                throw cleanup;
+            }
         }
     }
 
