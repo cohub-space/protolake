@@ -14,6 +14,8 @@ import java.util.Set;
 final class LakeCreationBackup {
     private final Path lake;
     private final Path backup;
+    private Path linkedIndex;
+    private boolean hadIndex;
     private final List<Path> replaced = new ArrayList<>();
     private final Set<Path> absent = new LinkedHashSet<>();
 
@@ -107,6 +109,51 @@ final class LakeCreationBackup {
         }
     }
 
+    // A linked checkout shares refs and configuration but owns a separate index. Ordinary
+    // Git add/commit takes its own locks. Save the index only when staging is about to start.
+    void preserveIndex(Path index) throws IOException {
+        if (!Files.notExists(index, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(index, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Expected a regular Git index at " + index);
+            }
+            Files.copy(index, backup.resolve("git-index"), StandardCopyOption.COPY_ATTRIBUTES);
+            hadIndex = true;
+        }
+        linkedIndex = index;
+    }
+
+    private void restoreIndex() throws IOException {
+        Path original = backup.resolve("git-index");
+        if (hadIndex && Files.isRegularFile(linkedIndex, LinkOption.NOFOLLOW_LINKS)
+                && Files.mismatch(original, linkedIndex) == -1) {
+            return;
+        }
+        if (!hadIndex && Files.notExists(linkedIndex, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        Path lock = linkedIndex.resolveSibling("index.lock");
+        if (hadIndex) {
+            Files.copy(original, lock, StandardCopyOption.COPY_ATTRIBUTES);
+        } else {
+            Files.createFile(lock);
+        }
+        try {
+            if (hadIndex) {
+                Files.move(lock, linkedIndex, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return;
+            }
+            Files.deleteIfExists(linkedIndex);
+        } catch (IOException failure) {
+            try {
+                Files.deleteIfExists(lock);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        Files.delete(lock);
+    }
+
     void restore() throws IOException {
         IOException failure = null;
         for (Path entry : replaced) {
@@ -126,11 +173,21 @@ final class LakeCreationBackup {
                 failure = accumulate(failure, e);
             }
         }
+        if (linkedIndex != null) {
+            try {
+                restoreIndex();
+            } catch (IOException e) {
+                failure = accumulate(failure, e);
+            }
+        }
         if (failure != null) {
+            String indexRecovery = linkedIndex == null ? "" : hadIndex
+                    ? " The saved worktree index is " + backup.resolve("git-index") + " for " + linkedIndex + "."
+                    : " The worktree originally had no index at " + linkedIndex + ".";
             throw new RecoveryRequired("Could not finish restoring " + lake + ": " + failure
                     + ". Keep both the lake and its backup. Correct the filesystem error and recover any remaining"
                     + " original entries from " + backup.resolve("originals") + " to their matching paths in " + lake
-                    + ". After recovery remove this attempt's " + lake.resolve("lake.yaml") + " before retrying.", failure);
+                    + "." + indexRecovery + " After recovery remove this attempt's " + lake.resolve("lake.yaml") + " before retrying.", failure);
         }
         discard();
     }
@@ -162,6 +219,8 @@ final class LakeCreationBackup {
             for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
                 Files.delete(path);
             }
+        } catch (java.io.UncheckedIOException e) {
+            throw e.getCause();
         }
     }
 }

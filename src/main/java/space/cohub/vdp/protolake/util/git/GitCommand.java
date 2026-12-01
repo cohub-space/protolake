@@ -6,6 +6,7 @@ import org.jboss.logging.Logger;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -67,6 +68,54 @@ public class GitCommand {
     public void commit(Path directory, String message) throws IOException {
         executeGit(directory, "commit", "-m", message);
         LOG.debugf("Committed with message: %s", message);
+    }
+
+    /** Resolve the index of a registered linked checkout whose gitfile belongs to this lake. */
+    public Path linkedWorktreeIndex(Path lake) throws IOException {
+        String[] paths = executeGitWithOutput(lake, "rev-parse", "--path-format=absolute",
+                "--git-dir", "--git-common-dir", "--show-toplevel").stripTrailing().split("\n");
+        if (paths.length == 3) {
+            Path admin = Path.of(paths[0]).toRealPath();
+            Path common = Path.of(paths[1]).toRealPath();
+            Path pointer = admin.resolve("gitdir");
+            if (common.resolve("worktrees").equals(admin.getParent())
+                    && Files.isSameFile(lake, Path.of(paths[2])) && Files.isRegularFile(pointer)) {
+                Path gitfile = admin.resolve(Files.readString(pointer).stripTrailing());
+                if (Files.isSameFile(gitfile, lake.resolve(".git"))) {
+                    return admin.resolve("index");
+                }
+            }
+        }
+        throw new IOException("Cannot protect Git metadata referenced by " + lake.resolve(".git")
+                + ". Initialize in a registered linked worktree, standalone repository or new directory.");
+    }
+
+    /** Stage the lake in its own worktree index and use the supplied identity only for this commit. */
+    public void commitLinkedLake(Path lake, Path index, String name, String email, String message) throws IOException {
+        Map<String, String> worktree = Map.of("GIT_INDEX_FILE", index.toString());
+        // A split index's backing files must remain available to the saved index on rollback.
+        executeGit(lake, worktree, "-c", "splitIndex.sharedIndexExpire=never", "add", "-A");
+        var before = revParse(lake, "HEAD");
+        try {
+            executeGit(lake, worktree, "-c", "user.name=" + name, "-c", "user.email=" + email,
+                    "-c", "splitIndex.sharedIndexExpire=never", "-c", "maintenance.auto=false", "commit", "-m", message);
+        } catch (IOException failure) {
+            // A post-commit hook can outlive the command timeout after Git has published the commit.
+            // The target checkout is reserved for init, so a new HEAD here belongs to this call.
+            boolean interrupted = Thread.interrupted();
+            try {
+                var after = revParse(lake, "HEAD");
+                if (after.isPresent() && !after.equals(before)) {
+                    LOG.warnf(failure, "Git published initialization commit %s before reporting failure", after.get());
+                    return;
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -186,16 +235,21 @@ public class GitCommand {
      * Executes a git command without capturing output.
      */
     private void executeGit(Path directory, String... args) throws IOException {
+        executeGit(directory, Map.of(), args);
+    }
+
+    private void executeGit(Path directory, Map<String, String> overrides, String... args) throws IOException {
         String command = "git " + String.join(" ", args);
 
         ProcessBuilder pb = gitProcess(directory, args);
+        pb.environment().putAll(overrides);
         pb.redirectErrorStream(true);
 
         Process process = pb.start();
         try {
             boolean finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
-                process.destroyForcibly();
+                process.destroyForcibly().onExit().join();
                 throw new IOException("Git command timed out: " + command);
             }
 
@@ -214,6 +268,7 @@ public class GitCommand {
                     ": " + command + "\n" + error);
             }
         } catch (InterruptedException e) {
+            process.destroyForcibly().onExit().join();
             Thread.currentThread().interrupt();
             throw new IOException("Git command interrupted", e);
         }
