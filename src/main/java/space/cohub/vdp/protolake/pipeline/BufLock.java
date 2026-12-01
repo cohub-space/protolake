@@ -160,6 +160,7 @@ public class BufLock {
      * A configuration that restricts input paths needs its own sources for the update.
      */
     public static List<Path> firstLockModuleRoots(Path lake) throws IOException {
+        lake = lake.toAbsolutePath().normalize();
         String remedy = " Add a .proto file in each configured module's included paths, then retry creation.";
         if (Files.exists(lake.resolve(WORKSPACE_FILE))) {
             throw new IOException("Lake creation cannot place a temporary proto for " + WORKSPACE_FILE

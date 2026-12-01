@@ -36,9 +36,8 @@ public class LakeInitializer {
     private static final Logger LOG = Logger.getLogger(LakeInitializer.class);
     // Exact output names keep unrelated entries in shared directories outside rollback.
     private static final List<String> CREATION_OUTPUTS = List.of(".git", "MODULE.bazel", "BUILD.bazel",
-            ".bazelrc", ".bazelrc.remote-cache", "package.json", "pnpm-lock.yaml", "protolakew",
-            "buf.gen.yaml", "buf.lock", "release-please-config.json", ".release-please-manifest.json", "README.md",
-            ".github/workflows/release.yml", ".github/workflows/publish-bundle.yml", ".github/workflows/pr-title-lint.yml",
+            ".bazelrc.remote-cache", "package.json", "pnpm-lock.yaml", "protolakew",
+            "buf.lock", "release-please-config.json", "README.md",
             "tools/BUILD.bazel", "tools/api_specs.bzl", "tools/proto_bundle.bzl", "tools/es_proto.bzl",
             "tools/protoc-gen-es-wrapper_generated.sh", "tools/pkg_editor_generated.py", "tools/gazelle_wrapper_generated.py",
             "tools/check_lockfile_generated.py", "tools/api_specs/api_specs_generated.py",
@@ -48,6 +47,9 @@ public class LakeInitializer {
             "tools/publish/pom_generator_generated.py", "tools/publish/pypi_publisher_generated.py",
             "tools/publish/npm_publisher_generated.py", "tools/publish/proto_loader_publisher_generated.py",
             "tools/publish/publisher_utils_generated.py");
+    // The render skips these when Files.exists follows their path to an existing entry.
+    private static final List<String> SEEDED_OUTPUTS = List.of(".bazelrc", "buf.gen.yaml", ".release-please-manifest.json",
+            ".github/workflows/release.yml", ".github/workflows/publish-bundle.yml", ".github/workflows/pr-title-lint.yml");
 
     @ConfigProperty(name = "protolake.storage.base-path", defaultValue = "/var/protolake/lakes")
     String basePath;
@@ -134,7 +136,13 @@ public class LakeInitializer {
         LakeCreationBackup saved = null;
         try {
             if (existing) {
-                saved = LakeCreationBackup.prepare(lakePath, CREATION_OUTPUTS);
+                List<String> outputs = new ArrayList<>(CREATION_OUTPUTS);
+                for (String nameToSeed : SEEDED_OUTPUTS) {
+                    if (!Files.exists(lakePath.resolve(nameToSeed))) {
+                        outputs.add(nameToSeed);
+                    }
+                }
+                saved = LakeCreationBackup.prepare(lakePath, outputs);
             }
             // Initialize git repository
             gitCommand.init(lakePath);
@@ -173,8 +181,10 @@ public class LakeInitializer {
         } catch (Exception e) {
             // Cleanup on failure
             LOG.errorf(e, "Failed to initialize lake: %s. Cleaning up.", name);
+            // Preparation can itself fail after moving some originals, before returning saved.
+            boolean recoveryRequired = e instanceof LakeCreationBackup.RecoveryRequired;
             try {
-                if (existing) {
+                if (existing && !recoveryRequired) {
                     if (saved != null) {
                         saved.restore();
                     }
@@ -182,10 +192,11 @@ public class LakeInitializer {
                         Files.deleteIfExists(lakePath.resolve("buf.yaml"));
                     }
                     Files.deleteIfExists(lakePath.resolve("lake.yaml"));
-                } else {
+                } else if (!existing) {
                     deleteDirectory(lakePath);
                 }
             } catch (Exception ex) {
+                recoveryRequired = ex instanceof LakeCreationBackup.RecoveryRequired;
                 e.addSuppressed(ex);
                 LOG.errorf(ex, "Failed to cleanup after initialization failure");
             }
@@ -193,18 +204,18 @@ public class LakeInitializer {
             for (Throwable cleanup : e.getSuppressed()) {
                 cause += "\nCleanup failed: " + cleanup.getMessage();
             }
-            if (writingFirstBufLock) {
+            if (!recoveryRequired && writingFirstBufLock) {
                 if (existing) {
                     cause += "\nOriginal files remain at " + lakePath + ".";
                 } else if (Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)) {
                     cause += "\nThe new lake directory was removed.";
                 }
             }
-            if (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)
-                    || (!existing && Files.exists(lakePath, LinkOption.NOFOLLOW_LINKS))) {
+            if (!recoveryRequired && (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)
+                    || (!existing && Files.exists(lakePath, LinkOption.NOFOLLOW_LINKS)))) {
                 cause += "\nMove " + lakePath + " aside before retrying so its remaining files are preserved.";
             }
-            if (writingFirstBufLock) {
+            if (!recoveryRequired && writingFirstBufLock) {
                 cause += " Retry lake creation after correcting the cause above.";
             }
             throw new IOException("Failed to initialize lake: " + cause, e);

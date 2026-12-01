@@ -73,6 +73,19 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
     }
     
     @Test
+    void existingBazelrcLinkSurvivesSeeding() throws IOException {
+        Path path = Files.createDirectories(basePath.resolve("seeded-lake"));
+        Files.writeString(path.resolve("settings.bazelrc"), "build --keep_going\n");
+        Files.createSymbolicLink(path.resolve(".bazelrc"), Path.of("settings.bazelrc"));
+
+        lakeInitializer.initializeLake("seeded-lake", "", "", LakeConfig.getDefaultInstance(), "");
+
+        assertThat(Files.readSymbolicLink(path.resolve(".bazelrc"))).isEqualTo(Path.of("settings.bazelrc"));
+        assertThat(Files.readString(path.resolve("settings.bazelrc"))).isEqualTo("build --keep_going\n");
+        assertThat(gitCommand.revParse(path, "HEAD")).isPresent();
+    }
+
+    @Test
     void existingModuleSurvivesFailedCreationAndRetryWithRealRenderingAndGit() throws IOException {
         Path path = Files.createDirectories(basePath.resolve("adopt-lake"));
         Path api = Files.createDirectory(path.resolve("api"));

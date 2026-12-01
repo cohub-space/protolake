@@ -68,6 +68,9 @@ final class LakeCreationBackup {
         } catch (IOException | RuntimeException failure) {
             try {
                 saved.restore();
+            } catch (RecoveryRequired recovery) {
+                failure.addSuppressed(recovery);
+                throw new RecoveryRequired(failure.getMessage() + "\n" + recovery.getMessage(), failure);
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }
@@ -124,14 +127,23 @@ final class LakeCreationBackup {
             }
         }
         if (failure != null) {
-            throw new IOException("Could not finish restoring " + lake + ". Keep its original entries at " + backup
-                    + ". First error: " + failure, failure);
+            throw new RecoveryRequired("Could not finish restoring " + lake + ": " + failure
+                    + ". Keep both the lake and its backup. Correct the filesystem error and recover any remaining"
+                    + " original entries from " + backup.resolve("originals") + " to their matching paths in " + lake
+                    + ". After recovery remove this attempt's " + lake.resolve("lake.yaml") + " before retrying.", failure);
         }
         discard();
     }
 
     void discard() throws IOException {
         removeTree(backup);
+    }
+
+    /** The failed operation left original entries in the private backup for manual recovery. */
+    static final class RecoveryRequired extends IOException {
+        RecoveryRequired(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     private static IOException accumulate(IOException first, IOException next) {
