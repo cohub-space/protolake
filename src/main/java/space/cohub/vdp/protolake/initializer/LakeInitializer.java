@@ -34,11 +34,20 @@ import java.util.Map;
 @ApplicationScoped
 public class LakeInitializer {
     private static final Logger LOG = Logger.getLogger(LakeInitializer.class);
-    // Those roots may be written or traversed by git init, workspace rendering and the first lock update.
+    // Exact output names keep unrelated entries in shared directories outside rollback.
     private static final List<String> CREATION_OUTPUTS = List.of(".git", "MODULE.bazel", "BUILD.bazel",
-            ".bazelrc", ".bazelrc.remote-cache", "tools", "package.json", "pnpm-lock.yaml", "protolakew",
-            "buf.gen.yaml", "buf.lock", "release-please-config.json", ".release-please-manifest.json", ".github",
-            "bundles", "common", "README.md");
+            ".bazelrc", ".bazelrc.remote-cache", "package.json", "pnpm-lock.yaml", "protolakew",
+            "buf.gen.yaml", "buf.lock", "release-please-config.json", ".release-please-manifest.json", "README.md",
+            ".github/workflows/release.yml", ".github/workflows/publish-bundle.yml", ".github/workflows/pr-title-lint.yml",
+            "tools/BUILD.bazel", "tools/api_specs.bzl", "tools/proto_bundle.bzl", "tools/es_proto.bzl",
+            "tools/protoc-gen-es-wrapper_generated.sh", "tools/pkg_editor_generated.py", "tools/gazelle_wrapper_generated.py",
+            "tools/check_lockfile_generated.py", "tools/api_specs/api_specs_generated.py",
+            "tools/api_specs/asyncapi_generated.py", "tools/api_specs/protodesc_generated.py",
+            "tools/bundler/jar_bundler_generated.py", "tools/bundler/wheel_builder_generated.py",
+            "tools/bundler/npm_bundler_generated.py", "tools/bundler/api_spec_files_generated.py",
+            "tools/publish/pom_generator_generated.py", "tools/publish/pypi_publisher_generated.py",
+            "tools/publish/npm_publisher_generated.py", "tools/publish/proto_loader_publisher_generated.py",
+            "tools/publish/publisher_utils_generated.py");
 
     @ConfigProperty(name = "protolake.storage.base-path", defaultValue = "/var/protolake/lakes")
     String basePath;
@@ -117,21 +126,16 @@ public class LakeInitializer {
             existing = true;
         }
         boolean creatingBufConfig = Files.notExists(lakePath.resolve("buf.yaml"), LinkOption.NOFOLLOW_LINKS);
-        if (existing) {
-            for (String output : CREATION_OUTPUTS) {
-                Path entry = lakePath.resolve(output);
-                if (!Files.notExists(entry, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new IOException("Lake creation would write into " + entry
-                            + ". Move this entry aside and retry, or initialize a separate lake.");
-                }
-            }
-        }
         List<Path> roots = creatingBufConfig ? List.of(lakePath) : BufLock.firstLockModuleRoots(lakePath);
         // Reserve this lake before any renderer or git operation can write to it.
         Files.createFile(lakePath.resolve("lake.yaml"));
 
         boolean writingFirstBufLock = false;
+        LakeCreationBackup saved = null;
         try {
+            if (existing) {
+                saved = LakeCreationBackup.prepare(lakePath, CREATION_OUTPUTS);
+            }
             // Initialize git repository
             gitCommand.init(lakePath);
             gitCommand.config(lakePath, "user.name", gitUserName);
@@ -156,6 +160,13 @@ public class LakeInitializer {
             gitCommand.addAll(lakePath);
             gitCommand.commit(lakePath, "Initialize ProtoLake: " + name);
 
+            if (saved != null) {
+                try {
+                    saved.discard();
+                } catch (IOException e) {
+                    LOG.warnf(e, "Lake committed, but its private initialization backup could not be removed: %s", e);
+                }
+            }
             LOG.infof("Successfully initialized lake: %s at %s", name, lakePath);
             return lake;
 
@@ -164,8 +175,8 @@ public class LakeInitializer {
             LOG.errorf(e, "Failed to initialize lake: %s. Cleaning up.", name);
             try {
                 if (existing) {
-                    for (String output : CREATION_OUTPUTS) {
-                        deleteDirectory(lakePath.resolve(output));
+                    if (saved != null) {
+                        saved.restore();
                     }
                     if (creatingBufConfig) {
                         Files.deleteIfExists(lakePath.resolve("buf.yaml"));
