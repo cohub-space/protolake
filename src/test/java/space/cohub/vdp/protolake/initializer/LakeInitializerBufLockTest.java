@@ -45,6 +45,7 @@ class LakeInitializerBufLockTest {
 
     private final List<String> steps = new ArrayList<>();
     private boolean updateFails;
+    private boolean blockOriginalRestore;
     private boolean stuck;
     private boolean cleanupFails;
     private boolean keepTempEntry;
@@ -102,6 +103,26 @@ class LakeInitializerBufLockTest {
         initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
         assertThat(steps).contains("git commit Initialize ProtoLake: demo");
         assertThat(Files.readString(api.resolve("notes"))).isEqualTo("keep these bytes");
+    }
+
+    @Test
+    void partialRollbackNamesTheBackupAndRetainsTheCreationMarker() throws IOException {
+        Path lake = Files.createDirectories(base.resolve("demo"));
+        Files.createDirectory(lake.resolve("tools"));
+        Files.writeString(lake.resolve("tools/BUILD.bazel"), "original tool rules");
+        blockOriginalRestore = updateFails = true;
+
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessageContaining("First buf.lock update failed")
+                .hasMessageContaining("Could not finish restoring")
+                .hasMessageContaining("recover any remaining original entries")
+                .hasMessageNotContaining("Original files remain at")
+                .hasMessageNotContaining("Move " + lake + " aside");
+        assertThat(lake.resolve("lake.yaml")).isRegularFile();
+        try (var backups = Files.newDirectoryStream(base, ".protolake-init-backup-*")) {
+            Path original = backups.iterator().next().resolve("originals/tools/BUILD.bazel");
+            assertThat(Files.readString(original)).isEqualTo("original tool rules");
+        }
     }
 
     @Test
@@ -314,6 +335,10 @@ class LakeInitializerBufLockTest {
                     assertThat(dir.toFile().setWritable(false)).isTrue();
                 }
                 if (updateFails) {
+                    if (blockOriginalRestore) {
+                        Files.move(lake.resolve("tools"), lake.resolve("displaced-tools"));
+                        Files.writeString(lake.resolve("tools"), "blocks restoring the directory");
+                    }
                     throw new IOException("buf dep update failed with exit code 1: Failure: could not reach buf.build");
                 }
                 Files.writeString(lake.resolve("buf.lock"), expectedLock);

@@ -57,6 +57,14 @@ class BufLockTest {
         lake = Files.createDirectories(tmp.resolve("lake"));
     }
 
+    @Test
+    void firstLockSupportsRelativeStorageWithAnExplicitRootModule() throws IOException {
+        Path relativeLake = Path.of(".").resolve(Path.of("").toAbsolutePath().relativize(lake));
+        Files.writeString(lake.resolve("buf.yaml"), "version: v2\nmodules:\n  - path: .\n");
+
+        assertThat(BufLock.firstLockModuleRoots(relativeLake)).containsExactly(lake);
+    }
+
     static Stream<Arguments> configs() {
         return Stream.of(
                 // name, buf.yaml, the cause it is refused with (null: no deps, or read as buf reads it)
