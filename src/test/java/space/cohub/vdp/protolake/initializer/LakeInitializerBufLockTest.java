@@ -126,6 +126,86 @@ class LakeInitializerBufLockTest {
     }
 
     @Test
+    void unreadableGeneratedDirectoryKeepsTheBackupDiagnosticForIncompleteRestoration() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        Path tools = Files.createDirectory(lake.resolve("tools"));
+        Files.writeString(tools.resolve("BUILD.bazel"), "uncommitted tool rules");
+        LakeCreationBackup saved = LakeCreationBackup.prepare(lake, List.of("tools/BUILD.bazel", "generated"));
+        Files.move(tools, lake.resolve("displaced"));
+        Files.writeString(tools, "restore cannot recreate a child of this file");
+        Path unreadable = Files.createDirectories(lake.resolve("generated/nested"));
+        Files.writeString(unreadable.resolve("output"), "generated");
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(unreadable.toFile().setReadable(false, false)
+                    && !Files.isReadable(unreadable));
+            try (var backups = Files.newDirectoryStream(base, ".protolake-init-backup-*")) {
+                Path originals = backups.iterator().next().resolve("originals");
+                assertThatThrownBy(saved::restore).isInstanceOf(LakeCreationBackup.RecoveryRequired.class)
+                        .hasMessageContaining(originals.toString())
+                        .satisfies(error -> assertThat(error.getCause().getSuppressed()).hasSize(1));
+                assertThat(Files.readString(originals.resolve("tools/BUILD.bazel")))
+                        .isEqualTo("uncommitted tool rules");
+            }
+        } finally {
+            unreadable.toFile().setReadable(true, true);
+        }
+    }
+
+    @Test
+    void linkedCommitRefusalPreservesIndexAndSharedConfigAndPermitsRetry() throws Exception {
+        Path main = Files.createDirectory(base.resolve("main"));
+        Path lake = base.resolve("demo");
+        git(main, "init", "-b", "primary");
+        git(main, "config", "user.name", "Fixture");
+        git(main, "config", "user.email", "fixture@example.invalid");
+        git(main, "commit", "--allow-empty", "-m", "seed");
+        git(main, "worktree", "add", "-b", "linked", lake.toString());
+        Files.writeString(lake.resolve("notes"), "staged");
+        git(lake, "add", "notes");
+        Files.writeString(lake.resolve("notes"), "unstaged");
+        Path hooks = Files.createDirectory(base.resolve("hooks"));
+        git(main, "config", "core.hooksPath", hooks.toString());
+        Path hook = Files.writeString(hooks.resolve("pre-commit"), "#!/bin/sh\nexit 1\n");
+        assertThat(hook.toFile().setExecutable(true)).isTrue();
+        Path index = Path.of(git(lake, "rev-parse", "--path-format=absolute", "--git-path", "index"));
+        byte[] staged = Files.readAllBytes(index);
+        byte[] config = Files.readAllBytes(main.resolve(".git/config"));
+        String head = git(main, "rev-parse", "HEAD");
+
+        LakeInitializer init = initializer();
+        init.gitCommand = new GitCommand();
+        init.gitUserName = "Lake Author";
+        init.gitUserEmail = "lake@example.invalid";
+        assertThatThrownBy(() -> init.initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(IOException.class).hasMessageContaining("commit");
+        assertThat(Files.readAllBytes(index)).isEqualTo(staged);
+        assertThat(Files.readString(lake.resolve("notes"))).isEqualTo("unstaged");
+        assertThat(git(lake, "rev-parse", "HEAD")).isEqualTo(head);
+        assertThat(Files.readAllBytes(main.resolve(".git/config"))).isEqualTo(config);
+        assertThat(lake.resolve("lake.yaml")).doesNotExist();
+
+        Files.delete(hook);
+        init.initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(git(lake, "rev-parse", "HEAD^")).isEqualTo(head);
+        assertThat(git(lake, "log", "-1", "--format=%an <%ae>")).isEqualTo("Lake Author <lake@example.invalid>");
+        assertThat(git(lake, "status", "--porcelain")).isEmpty();
+        assertThat(git(main, "rev-parse", "HEAD")).isEqualTo(head);
+        assertThat(Files.readAllBytes(main.resolve(".git/config"))).isEqualTo(config);
+    }
+
+    private static String git(Path repo, String... args) throws Exception {
+        List<String> command = new ArrayList<>(List.of("git", "-C", repo.toString()));
+        command.addAll(List.of(args));
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+        builder.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+        builder.environment().put("GIT_CONFIG_NOSYSTEM", "1");
+        Process process = builder.start();
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(process.waitFor()).as(output).isZero();
+        return output.strip();
+    }
+
+    @Test
     void existingGeneratedDestinationIsRestoredAfterAFailedUpdate() throws IOException {
         Path lake = Files.createDirectory(base.resolve("demo"));
         Files.writeString(lake.resolve("README.md"), "my readme");

@@ -63,6 +63,14 @@ with the right mounts and env. Common commands:
 Add `--pull always` for CI to ensure the latest image; `--js-target
 <path>` (repeatable) to npm-workspace-install into a frontend project.
 
+When initializing an existing Git worktree, finish other staging or commit
+operations in that checkout first. A linked checkout uses its own index and
+the configured ProtoLake identity for the initialization commit. Its other
+worktrees can continue working. A rejected commit restores the lake files
+and index. Git hooks run normally. Changes a hook makes outside the lake
+remain the hook's responsibility. Git may retain unreachable objects for
+its usual garbage collection.
+
 **The locks.** Run `./protolakew pin` from the lake root to refresh
 `buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
 each `buf.yaml` dep resolves to; `init` writes the first one. Validation

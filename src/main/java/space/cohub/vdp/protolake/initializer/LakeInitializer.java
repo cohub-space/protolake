@@ -135,6 +135,8 @@ public class LakeInitializer {
         boolean writingFirstBufLock = false;
         LakeCreationBackup saved = null;
         try {
+            Path linkedIndex = Files.isRegularFile(lakePath.resolve(".git"), LinkOption.NOFOLLOW_LINKS)
+                    ? gitCommand.linkedWorktreeIndex(lakePath) : null;
             if (existing) {
                 List<String> outputs = new ArrayList<>(CREATION_OUTPUTS);
                 for (String nameToSeed : SEEDED_OUTPUTS) {
@@ -142,12 +144,17 @@ public class LakeInitializer {
                         outputs.add(nameToSeed);
                     }
                 }
+                if (linkedIndex != null) {
+                    outputs.remove(".git");
+                }
                 saved = LakeCreationBackup.prepare(lakePath, outputs);
             }
             // Initialize git repository
-            gitCommand.init(lakePath);
-            gitCommand.config(lakePath, "user.name", gitUserName);
-            gitCommand.config(lakePath, "user.email", gitUserEmail);
+            if (linkedIndex == null) {
+                gitCommand.init(lakePath);
+                gitCommand.config(lakePath, "user.name", gitUserName);
+                gitCommand.config(lakePath, "user.email", gitUserEmail);
+            }
 
             // Generate lake.yaml configuration
             generateLakeYaml(lake);
@@ -165,8 +172,14 @@ public class LakeInitializer {
             writingFirstBufLock = false;
 
             // Initial git commit
-            gitCommand.addAll(lakePath);
-            gitCommand.commit(lakePath, "Initialize ProtoLake: " + name);
+            String message = "Initialize ProtoLake: " + name;
+            if (linkedIndex == null) {
+                gitCommand.addAll(lakePath);
+                gitCommand.commit(lakePath, message);
+            } else {
+                saved.preserveIndex(linkedIndex);
+                gitCommand.commitLinkedLake(lakePath, linkedIndex, gitUserName, gitUserEmail, message);
+            }
 
             if (saved != null) {
                 try {
