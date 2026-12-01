@@ -62,7 +62,18 @@ class BufLockTest {
         Path relativeLake = Path.of(".").resolve(Path.of("").toAbsolutePath().relativize(lake));
         Files.writeString(lake.resolve("buf.yaml"), "version: v2\nmodules:\n  - path: .\n");
 
-        assertThat(BufLock.firstLockModuleRoots(relativeLake)).containsExactly(lake);
+        assertThat(BufLock.firstLockModuleRoots(relativeLake)).containsExactly(lake.toRealPath());
+    }
+
+    @Test
+    void firstLockFollowsTheStorageAliasBeforeResolvingItsParent() throws IOException {
+        Files.createDirectories(tmp.resolve("store/current"));
+        Path project = Files.createDirectories(tmp.resolve("store/lakes/demo"));
+        Files.writeString(project.resolve("buf.yaml"), "version: v2\nmodules:\n  - path: .\n");
+        Files.createSymbolicLink(tmp.resolve("current"), Path.of("store/current"));
+        Path relativeBase = Path.of("").toAbsolutePath().relativize(tmp).resolve("current/../lakes");
+
+        assertThat(BufLock.firstLockModuleRoots(relativeBase.resolve("demo"))).containsExactly(project.toRealPath());
     }
 
     static Stream<Arguments> configs() {

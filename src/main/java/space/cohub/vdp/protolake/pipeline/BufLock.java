@@ -160,7 +160,7 @@ public class BufLock {
      * A configuration that restricts input paths needs its own sources for the update.
      */
     public static List<Path> firstLockModuleRoots(Path lake) throws IOException {
-        lake = lake.toAbsolutePath().normalize();
+        lake = lake.toRealPath();
         String remedy = " Add a .proto file in each configured module's included paths, then retry creation.";
         if (Files.exists(lake.resolve(WORKSPACE_FILE))) {
             throw new IOException("Lake creation cannot place a temporary proto for " + WORKSPACE_FILE
@@ -194,7 +194,7 @@ public class BufLock {
             String path = module.path("path").asText("");
             Path root = lake.resolve(path).normalize();
             if (path.isBlank() || !root.startsWith(lake) || !Files.isDirectory(root)
-                    || !root.toRealPath().startsWith(lake.toRealPath())) {
+                    || !root.toRealPath().startsWith(lake)) {
                 throw new IOException("Cannot place a temporary proto in buf.yaml module path "
                         + printable(path) + ". Supply an existing module directory within the lake." + remedy);
             }
