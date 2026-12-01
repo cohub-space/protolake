@@ -105,12 +105,12 @@ class LakeInitializerBufLockTest {
     }
 
     @Test
-    void existingGeneratedDestinationIsPreservedBeforeRendering() throws IOException {
+    void existingGeneratedDestinationIsRestoredAfterAFailedUpdate() throws IOException {
         Path lake = Files.createDirectory(base.resolve("demo"));
         Files.writeString(lake.resolve("README.md"), "my readme");
+        updateFails = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
-                .hasMessageContaining("README.md").hasMessageContaining("Move this entry aside");
-        assertThat(steps).isEmpty();
+                .hasMessageContaining("First buf.lock update failed");
         assertThat(Files.readString(lake.resolve("README.md"))).isEqualTo("my readme");
         assertThat(lake.resolve("lake.yaml")).doesNotExist();
     }

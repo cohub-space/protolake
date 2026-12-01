@@ -79,6 +79,17 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
         String config = "version: v2\nmodules:\n  - path: api\n";
         Files.writeString(path.resolve("buf.yaml"), config);
         Files.writeString(api.resolve("notes.txt"), "original bytes");
+        Path disjoint = Files.createDirectories(path.resolve("tools/private")).resolve("user.txt");
+        Files.writeString(disjoint, "my own tool");
+        Path userLink = Files.createSymbolicLink(disjoint.resolveSibling("user-link"), Path.of("user.txt"));
+        Path readme = path.resolve("README.md");
+        Files.writeString(readme, "original readme");
+        gitCommand.init(path);
+        gitCommand.config(path, "user.name", "Before Init");
+        gitCommand.config(path, "user.email", "before@example.invalid");
+        Path gitConfig = path.resolve(".git/config");
+        byte[] originalGitConfig = Files.readAllBytes(gitConfig);
+        assertThat(gitCommand.revParse(path, "HEAD")).isEmpty();
         when(bufLock.update(path)).thenThrow(new IOException("simulated registry refusal"))
                 .thenReturn(java.util.Set.of());
 
@@ -86,13 +97,21 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
                 .hasMessageContaining("simulated registry refusal");
         try (var entries = Files.list(path)) {
             assertThat(entries.map(p -> p.getFileName().toString()).toList())
-                    .containsExactlyInAnyOrder("buf.yaml", "api");
+                    .containsExactlyInAnyOrder("buf.yaml", "api", ".git", "README.md", "tools");
         }
+        assertThat(Files.readAllBytes(gitConfig)).isEqualTo(originalGitConfig);
+        assertThat(gitCommand.revParse(path, "HEAD")).isEmpty();
+        assertThat(Files.readString(disjoint)).isEqualTo("my own tool");
+        assertThat(Files.readSymbolicLink(userLink)).isEqualTo(Path.of("user.txt"));
+        assertThat(Files.readString(readme)).isEqualTo("original readme");
         assertThat(Files.readString(api.resolve("notes.txt"))).isEqualTo("original bytes");
         assertThat(Files.readString(path.resolve("buf.yaml"))).isEqualTo(config);
         lakeInitializer.initializeLake("adopt-lake", "", "", LakeConfig.getDefaultInstance(), "");
         assertThat(gitCommand.revParse(path, "HEAD")).isPresent();
         assertThat(gitCommand.isClean(path)).isTrue();
+        assertThat(Files.readString(disjoint)).isEqualTo("my own tool");
+        assertThat(Files.readSymbolicLink(userLink)).isEqualTo(Path.of("user.txt"));
+        assertThat(Files.readString(readme)).contains("adopt-lake");
         try (var files = Files.list(api)) {
             assertThat(files.toList()).containsExactly(api.resolve("notes.txt"));
         }
