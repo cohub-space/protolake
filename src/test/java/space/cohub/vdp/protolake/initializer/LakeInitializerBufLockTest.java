@@ -2,9 +2,12 @@ package space.cohub.vdp.protolake.initializer;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import protolake.v1.Lake;
 import protolake.v1.LakeConfig;
-import space.cohub.vdp.protolake.pipeline.BufLock;
+import space.cohub.vdp.protolake.pipeline.BufLocks;
+import space.cohub.vdp.protolake.util.buf.BufCommand;
 import space.cohub.vdp.protolake.util.git.GitCommand;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
 
@@ -14,7 +17,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -28,8 +30,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class LakeInitializerBufLockTest {
 
-    private static final String UPDATE_FAILURE = "Failed to initialize lake: Could not resolve buf.yaml's deps"
-            + " to write the first buf.lock. buf dep update failed with exit code 1: Failure: could not reach buf.build\n";
+    private static final String UPDATE_FAILURE = "Failed to initialize lake: First buf.lock update failed. "
+            + "java.io.IOException: buf dep update failed with exit code 1: Failure: could not reach buf.build\n";
+    private static final String FIRST_LOCK = "version: v1\ndeps:\n"
+            + "  - remote: buf.build\n    owner: googleapis\n    repository: googleapis\n"
+            + "    commit: c17df5b2beca46928cc87d5656bd5343\n"
+            + "  - remote: buf.build\n    owner: bufbuild\n    repository: protovalidate\n"
+            + "    commit: 511051f7f4374c3ca873b53ae68a9288\n";
     private static final String RETRY = " Retry lake creation after correcting the cause above, with access to"
             + " the deps' registry (buf.build for the default deps).";
 
@@ -39,6 +46,11 @@ class LakeInitializerBufLockTest {
     private final List<String> steps = new ArrayList<>();
     private boolean updateFails;
     private boolean stuck;
+    private boolean cleanupFails;
+    private boolean keepTempEntry;
+    private String gitFailure;
+    private String expectedLock = FIRST_LOCK;
+    private String updateProto;
 
     @Test
     void creationRunsOneUpdate_afterBufYaml_beforeTheFirstCommit_whichHoldsBufLock() throws IOException {
@@ -51,6 +63,22 @@ class LakeInitializerBufLockTest {
                 "git add all, buf.lock present",
                 "git commit Initialize ProtoLake: demo");
         assertThat(lake.getName()).isEqualTo("lakes/demo");
+        assertThat(updateProto).contains("import public \"google/api/annotations.proto\";",
+                "import public \"buf/validate/validate.proto\";");
+        assertThat(Files.readString(base.resolve("demo/buf.lock"))).isEqualTo(FIRST_LOCK);
+    }
+
+    @Test
+    void anExistingBufConfigKeepsItsOwnDependencies() throws IOException {
+        Path lake = Files.createDirectories(base.resolve("demo"));
+        String config = "version: v1\n";
+        Files.writeString(lake.resolve("buf.yaml"), config);
+        expectedLock = "version: v1\n";
+
+        initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(Files.readString(lake.resolve("buf.yaml"))).isEqualTo(config);
+        assertThat(updateProto).isEqualTo("syntax = \"proto3\";\n");
+        assertNoProto(lake);
     }
 
     @Test
@@ -83,7 +111,7 @@ class LakeInitializerBufLockTest {
                         .hasMessage(UPDATE_FAILURE + "The new lake directory was removed." + RETRY);
             } else {
                 failure.isInstanceOf(IOException.class).hasMessage(
-                        UPDATE_FAILURE + "Check " + lake + " for files left by this attempt." + RETRY);
+                        UPDATE_FAILURE + "Move " + lake + " aside before retrying so its remaining files are preserved." + RETRY);
             }
             assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
         } finally {
@@ -94,8 +122,59 @@ class LakeInitializerBufLockTest {
         }
     }
 
+    @Test
+    void movingTheRemainingLakeAsideAllowsCreationToBeRetried() throws IOException {
+        Path lake = base.resolve("demo");
+        updateFails = cleanupFails = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .hasMessage(UPDATE_FAILURE + "Move " + lake
+                        + " aside before retrying so its remaining files are preserved." + RETRY);
+        assertThat(lake.resolve("lake.yaml")).isRegularFile();
+        assertNoProto(lake);
+        Path saved = Files.move(lake, base.resolve("saved"));
+        updateFails = cleanupFails = false;
+        initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(saved.resolve("lake.yaml")).isRegularFile();
+        assertThat(Files.readString(lake.resolve("buf.lock"))).isEqualTo(FIRST_LOCK);
+    }
+
+    @Test
+    void failureRemovingTheTemporaryProtoKeepsTheFilesystemCause() {
+        keepTempEntry = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(IOException.class)
+                .hasMessageStartingWith("Failed to initialize lake: First buf.lock update failed. "
+                        + "java.nio.file.DirectoryNotEmptyException: ")
+                .hasMessageEndingWith("The new lake directory was removed." + RETRY);
+        assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));
+        assertThat(base.resolve("demo")).doesNotExist();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"add", "commit"})
+    void gitFailureAfterTheUpdateReportsOnlyTheGitFailure(String step) {
+        gitFailure = step;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(IOException.class).hasMessage("Failed to initialize lake: git " + step + " failed");
+        assertThat(base.resolve("demo")).doesNotExist();
+    }
+
+    private static void assertNoProto(Path lake) throws IOException {
+        try (var files = Files.walk(lake)) {
+            assertThat(files.filter(p -> p.toString().endsWith(".proto")).toList()).isEmpty();
+        }
+    }
+
     private LakeInitializer initializer() {
-        LakeInitializer initializer = new LakeInitializer();
+        LakeInitializer initializer = new LakeInitializer() {
+            @Override
+            void deleteDirectory(Path path) throws IOException {
+                if (cleanupFails) {
+                    throw new IOException("cleanup failed");
+                }
+                super.deleteDirectory(path);
+            }
+        };
         initializer.basePath = base.toString();
         initializer.gitUserName = "t";
         initializer.gitUserEmail = "t@example.com";
@@ -111,12 +190,20 @@ class LakeInitializerBufLockTest {
             }
 
             @Override
-            public void addAll(Path directory) {
+            public void addAll(Path directory) throws IOException {
+                assertNoProto(directory);
+                assertThat(Files.readString(directory.resolve("buf.lock"))).isEqualTo(expectedLock);
+                if ("add".equals(gitFailure)) {
+                    throw new IOException("git add failed");
+                }
                 steps.add("git add all, buf.lock " + presence(directory.resolve("buf.lock")));
             }
 
             @Override
-            public void commit(Path directory, String message) {
+            public void commit(Path directory, String message) throws IOException {
+                if ("commit".equals(gitFailure)) {
+                    throw new IOException("git commit failed");
+                }
                 steps.add("git commit " + message);
             }
         };
@@ -132,13 +219,26 @@ class LakeInitializerBufLockTest {
             @Override
             public void initializeWorkspace(Lake lake) throws IOException {
                 steps.add("render buf.yaml");
-                Files.writeString(base.resolve("demo/buf.yaml"),
-                        "version: v1\ndeps:\n  - buf.build/googleapis/googleapis\n");
+                Path config = base.resolve("demo/buf.yaml");
+                if (Files.notExists(config)) {
+                    Files.writeString(config, "version: v1\ndeps:\n  - buf.build/googleapis/googleapis\n"
+                            + "  - buf.build/bufbuild/protovalidate\n");
+                }
             }
         };
-        initializer.bufLock = new BufLock() {
+        initializer.bufLock = BufLocks.with(new BufCommand() {
             @Override
-            public Set<String> update(Path lake) throws IOException {
+            public void depUpdate(Path lake) throws IOException {
+                BufLocks.requireProto(lake);
+                try (var protos = Files.newDirectoryStream(lake, "*.proto")) {
+                    Path proto = protos.iterator().next();
+                    updateProto = Files.readString(proto);
+                    if (keepTempEntry) {
+                        Files.delete(proto);
+                        Files.createDirectory(proto);
+                        Files.createFile(proto.resolve("child"));
+                    }
+                }
                 steps.add("buf dep update in " + lake + ", buf.yaml " + presence(lake.resolve("buf.yaml")));
                 if (stuck) {
                     Path dir = Files.createDirectories(lake.resolve("stuck"));
@@ -148,11 +248,9 @@ class LakeInitializerBufLockTest {
                 if (updateFails) {
                     throw new IOException("buf dep update failed with exit code 1: Failure: could not reach buf.build");
                 }
-                Files.writeString(lake.resolve("buf.lock"), "version: v1\ndeps:\n  - remote: buf.build\n"
-                        + "    owner: googleapis\n    repository: googleapis\n");
-                return Set.of("buf.build/googleapis/googleapis");
+                Files.writeString(lake.resolve("buf.lock"), expectedLock);
             }
-        };
+        }, base.resolve("module").toString());
         return initializer;
     }
 
