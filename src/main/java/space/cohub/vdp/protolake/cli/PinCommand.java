@@ -85,7 +85,7 @@ public class PinCommand implements Runnable {
             lake = lakeResolver.resolveLake(directory);
             lock = LakeUtil.getLocalPath(lake, basePath).resolve(LOCK);
             entry = lock.toString();
-            before = readIfPresent(lock);
+            before = readMavenLockIfPresent(lock);
             bufLockFile = lock.resolveSibling(BufLock.LOCK_FILE);
             entry = bufLockFile.toString();
             bufBefore = BufLockState.read(bufLockFile);
@@ -179,15 +179,9 @@ public class PinCommand implements Runnable {
     private record BufLockState(byte[] bytes, Path link, Integer mode, Object sharedFileKey) {
         static BufLockState read(Path path) throws IOException {
             Path link = Files.isSymbolicLink(path) ? Files.readSymbolicLink(path) : null;
-            BasicFileAttributes attributes;
-            try {
-                attributes = Files.readAttributes(path, BasicFileAttributes.class);
-            } catch (NoSuchFileException e) {
+            BasicFileAttributes attributes = regularLockAttributes(path, true);
+            if (attributes == null) {
                 return new BufLockState(null, link, null, null);
-            }
-            if (!attributes.isRegularFile()) {
-                throw new IOException(attributes.isDirectory() ? "Is a directory"
-                        : "Expected a regular file or a link to one");
             }
             Map<String, Object> unix = link == null && path.getFileSystem().supportedFileAttributeViews().contains("unix")
                     ? Files.readAttributes(path, "unix:mode,nlink", LinkOption.NOFOLLOW_LINKS) : Map.of();
@@ -269,12 +263,51 @@ public class PinCommand implements Runnable {
         }
     }
 
-    private static byte[] readIfPresent(Path file) throws IOException {
+    private static BasicFileAttributes regularLockAttributes(Path path, boolean bufLock) throws IOException {
+        BasicFileAttributes attributes;
         try {
-            return Files.readAllBytes(file);
+            attributes = Files.readAttributes(path, BasicFileAttributes.class);
         } catch (NoSuchFileException e) {
+            if (!bufLock && Files.isSymbolicLink(path)) {
+                throw mavenLockRefusal("a dangling symbolic link");
+            }
             return null;
+        } catch (IOException e) {
+            if (!bufLock && Files.isSymbolicLink(path)) {
+                throw mavenLockRefusal("a symbolic link whose target could not be resolved (" + e + ")");
+            }
+            throw e;
         }
+        if (attributes.isRegularFile()) {
+            return attributes;
+        }
+        if (bufLock) {
+            throw new IOException(attributes.isDirectory() ? "Is a directory"
+                    : "Expected a regular file or a link to one");
+        }
+        String kind = attributes.isDirectory() ? "a directory" : specialFileKind(path);
+        throw mavenLockRefusal(Files.isSymbolicLink(path) ? "a link to " + kind : kind);
+    }
+
+    private static String specialFileKind(Path path) throws IOException {
+        if (!path.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            return "a special file";
+        }
+        return switch ((int) Files.getAttribute(path, "unix:mode") & 0170000) {
+            case 0010000 -> "a FIFO";
+            case 0140000 -> "a socket";
+            case 0020000 -> "a character device";
+            case 0060000 -> "a block device";
+            default -> "a special file";
+        };
+    }
+
+    private static IOException mavenLockRefusal(String kind) {
+        return new IOException("Is " + kind + " (move it aside, then run ./protolakew pin again)");
+    }
+
+    private static byte[] readMavenLockIfPresent(Path path) throws IOException {
+        return regularLockAttributes(path, false) == null ? null : Files.readAllBytes(path);
     }
 
     /** The registries buf.yaml's deps name: each module name's first part, {@code <remote>}. */
@@ -310,7 +343,11 @@ public class PinCommand implements Runnable {
     }
 
     static void requirePinnedLock(Path lock) throws IOException {
-        if (!isLock(Files.readAllBytes(lock))) {
+        byte[] bytes = readMavenLockIfPresent(lock);
+        if (bytes == null) {
+            throw new NoSuchFileException(lock.toString());
+        }
+        if (!isLock(bytes)) {
             throw new IOException("expected a rules_jvm_external lock in v1, v2 or v3 format");
         }
     }
@@ -328,7 +365,7 @@ public class PinCommand implements Runnable {
                         ? "Removed the " + name + " the pin created; the lake has none, as before."
                         : "The lake has no " + name + ", as before.";
             }
-            if (Files.isRegularFile(lock) && Arrays.equals(Files.readAllBytes(lock), before)) {
+            if (Arrays.equals(readMavenLockIfPresent(lock), before)) {
                 return name + " is unchanged.";
             }
             Files.write(lock, before);
