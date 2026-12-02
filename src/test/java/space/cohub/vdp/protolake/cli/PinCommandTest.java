@@ -21,11 +21,16 @@ import space.cohub.vdp.protolake.util.buf.BufCommand;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +38,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * {@code protolake pin} renders the workspace, rewrites {@code buf.lock} with
@@ -65,7 +71,9 @@ class PinCommandTest {
     private Path bufLock;
     private final List<String> steps = new ArrayList<>();
     private boolean resolveFails;
-    private enum PinWrite { COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL }
+    private enum PinWrite {
+        COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL, DANGLING_LINK
+    }
 
     private PinWrite write = PinWrite.COMPLETE;
     /** What the stand-in for buf dep update does in the directory it runs in. */
@@ -593,14 +601,75 @@ class PinCommandTest {
     }
 
     @Test
-    void directoryAtLockPathReportsTheEntryAndTheReadFailure() throws IOException {
+    void directoryAtLockPathIsRefusedAndCanBeMovedAside() throws IOException {
         Files.createDirectory(lock);
-        IOException cause = assertThrows(IOException.class, () -> Files.readAllBytes(lock));
+        Path child = Files.writeString(lock.resolve("child"), "keep");
+
+        assertMavenLockRefused("a directory");
+        assertThat(child).hasContent("keep");
+        Files.move(lock, tmp.resolve("saved-directory"));
+        assertThat(pin()).as(output()).isZero();
+        assertThat(lock).hasContent(PINNED);
+    }
+
+    @Test
+    void danglingMavenLockIsRefusedBeforeCreatingItsTarget() throws IOException {
+        Files.createDirectory(root.resolve("pins"));
+        Path target = Path.of("pins", "current.json");
+        Files.createSymbolicLink(lock, target);
+
+        assertMavenLockRefused("a dangling symbolic link");
+        assertThat(Files.readSymbolicLink(lock)).isEqualTo(target);
+        assertThat(Files.notExists(root.resolve(target), LinkOption.NOFOLLOW_LINKS)).isTrue();
+    }
+
+    @Test
+    void unresolvableMavenLockLinkReportsTheFilesystemError() throws IOException {
+        Files.createSymbolicLink(lock, lock.getFileName());
+        IOException cause = assertThrows(IOException.class, () -> Files.readAttributes(lock, BasicFileAttributes.class));
+
+        assertMavenLockRefused("a symbolic link whose target could not be resolved (" + cause + ")");
+        assertThat(Files.readSymbolicLink(lock)).isEqualTo(lock.getFileName());
+    }
+
+    @Test
+    void fifoAtMavenLockPathIsRefusedBeforeReading() throws Exception {
+        assertThat(new ProcessBuilder("mkfifo", lock.toString()).start().waitFor()).isZero();
+        try (var bothEnds = FileChannel.open(lock, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            try {
+                assertTimeoutPreemptively(Duration.ofSeconds(3), () -> assertMavenLockRefused("a FIFO"));
+            } finally {
+                // Closing the last writer lets a timed-out read finish. Move the FIFO first to prevent a second open.
+                Files.move(lock, tmp.resolve("saved-fifo"));
+            }
+        }
+    }
+
+    private void assertMavenLockRefused(String kind) throws IOException {
+        Object original = Files.readAttributes(lock, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(steps).isEmpty();
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("[protolake] Pin failed at " + lock
+                + ": java.io.IOException: Is " + kind + " (move it aside, then run ./protolakew pin again)\n"
+                + "[protolake] Nothing was changed.");
+        assertThat(Files.readAttributes(lock, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey())
+                .isEqualTo(original);
+        assertThat(bufLock).doesNotExist();
+    }
+
+    @Test
+    void danglingMavenLockFromBazelIsRefusedOnReadBackAndRestore() throws IOException {
+        Files.writeString(lock, STALE);
+        write = PinWrite.DANGLING_LINK;
 
         assertThat(pin()).isEqualTo(1);
-        assertThat(steps).isEmpty();
-        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] Pin failed at " + lock + ": " + cause, "[protolake] Nothing was changed.");
+        String cause = lock + ": java.io.IOException: Is a dangling symbolic link (move it aside,"
+                + " then run ./protolakew pin again)";
+        assertThat(err.toString(StandardCharsets.UTF_8)).containsSubsequence(
+                "Could not verify the result of bazel run @maven//:pin at " + cause,
+                "Could not put maven_install.json back as it was before the pin at " + cause);
+        assertThat(Files.readSymbolicLink(lock)).isEqualTo(Path.of("missing.json"));
+        assertThat(Files.notExists(root.resolve("missing.json"), LinkOption.NOFOLLOW_LINKS)).isTrue();
     }
 
     @Test
@@ -769,6 +838,10 @@ class PinCommandTest {
                     case NOTHING -> { }
                     case INVALID_FORMAT -> Files.writeString(lock, UNSUPPORTED);
                     case REJECT_CONTENTS -> throw new IOException("invalid artifact entry");
+                    case DANGLING_LINK -> {
+                        Files.delete(lock);
+                        Files.createSymbolicLink(lock, Path.of("missing.json"));
+                    }
                     case PARTIAL_FAILURE -> {
                         Files.writeString(lock, "{\"vers");
                         throw new IOException("Bazel command failed with exit code 1\n"

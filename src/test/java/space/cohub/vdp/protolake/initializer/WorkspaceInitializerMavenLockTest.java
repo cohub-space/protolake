@@ -67,14 +67,15 @@ class WorkspaceInitializerMavenLockTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file"})
-    void renderWarnsOnceExactlyWhenThereIsNoRegularLock(String state) throws Exception {
+    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file", "empty file"})
+    void renderReportsMissingAndEmptyLocks(String state) throws Exception {
         Path root = Files.createDirectories(tmp.resolve("demo"));
         Path lock = root.resolve(WorkspaceInitializer.MAVEN_LOCK_FILE);
         switch (state) {
             case "directory" -> Files.createDirectory(lock);
             case "dangling link" -> Files.createSymbolicLink(lock, root.resolve("missing"));
-            case "regular file" -> Files.createFile(lock);
+            case "regular file" -> Files.writeString(lock, "{\"version\": \"3\"}\n");
+            case "empty file" -> Files.createFile(lock);
         }
         Lake lake = Lake.newBuilder().setName(LakeUtil.toResourceName("demo")).build();
         Logger logger = Logger.getLogger(WorkspaceInitializer.class.getName());
@@ -93,6 +94,11 @@ class WorkspaceInitializerMavenLockTest {
         if (state.equals("regular file")) {
             assertThat(block).contains(LOCK_LINES);
             assertThat(warnings.size()).isZero();
+        } else if (state.equals("empty file")) {
+            assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", LOCK_LINES));
+            assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
+                    "Lake demo: maven_install.json is empty, so its Maven artifacts are not pinned yet."
+                            + " ./protolakew pin fills it. An interrupted pin can leave it empty.");
         } else {
             assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", ""));
             assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
