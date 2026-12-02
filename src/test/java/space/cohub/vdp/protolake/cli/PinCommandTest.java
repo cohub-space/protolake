@@ -26,6 +26,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.channels.FileChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -33,15 +34,19 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.spi.FileSystemProvider;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * {@code protolake pin} renders the workspace, rewrites {@code buf.lock} with
@@ -706,6 +711,22 @@ class PinCommandTest {
         }
         assertThat(pin()).as(output()).isZero();
         assertThat(lock).hasContent(PINNED);
+    }
+
+    @Test
+    void blockDeviceModeHasItsOwnRefusalLabel() throws Exception {
+        // Supply the device's metadata without pointing the test at a real disk.
+        Path path = mock(Path.class);
+        FileSystem fileSystem = mock(FileSystem.class);
+        FileSystemProvider provider = mock(FileSystemProvider.class);
+        when(path.getFileSystem()).thenReturn(fileSystem);
+        when(fileSystem.supportedFileAttributeViews()).thenReturn(Set.of("unix"));
+        when(fileSystem.provider()).thenReturn(provider);
+        when(provider.readAttributes(path, "unix:mode")).thenReturn(Map.of("mode", 0060000));
+
+        var specialFileKind = PinCommand.class.getDeclaredMethod("specialFileKind", Path.class);
+        specialFileKind.setAccessible(true);
+        assertThat(specialFileKind.invoke(null, path)).isEqualTo("a block device");
     }
 
     @Test
