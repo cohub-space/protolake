@@ -36,6 +36,7 @@
 #     --registry-token TOKEN   Bearer token for registry auth (sets REGISTRY_TOKEN). The
 #                              protolake server maps this to MAVEN_PASSWORD with
 #                              MAVEN_USER=oauth2accesstoken for `maven_publish`.
+#   REGISTRY_TOKEN, NPM_REGISTRY_TOKEN, MAVEN_PASSWORD go to docker by name (-e NAME): no value on its command line.
 #
 set -euo pipefail
 
@@ -53,6 +54,16 @@ if [ -n "$LAKE_PREFIX" ]; then
 else
     MOUNT_TARGET="/proto-lake/${LAKE_NAME}"
 fi
+
+# Refuse any argument beginning with --registry-token= before starting a child.
+for ((arg_index=1; arg_index <= $#; arg_index++)); do
+    case "${!arg_index}" in
+        --registry-token=*)
+            echo "ERROR: --registry-token=VALUE is unsupported. Set REGISTRY_TOKEN in the environment or use --registry-token VALUE." >&2
+            exit 1
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 JS_TARGET_PATHS=()
@@ -212,21 +223,24 @@ DOCKER_ARGS+=(
     -e "PYPI_REPO=${PYPI_REPO:-/home/protolake/.cache/pip/simple}"
 )
 
-# Pass through registry credentials if set
-if [ -n "${REGISTRY_TOKEN:-}" ]; then
-    DOCKER_ARGS+=(-e "REGISTRY_TOKEN=${REGISTRY_TOKEN}")
+# Test credential presence without writing the value to a bash -x trace.
+if [ -n "${REGISTRY_TOKEN:+set}" ]; then
+    export REGISTRY_TOKEN
+    DOCKER_ARGS+=(-e REGISTRY_TOKEN)
 fi
 if [ -n "${MAVEN_USER:-}" ]; then
     DOCKER_ARGS+=(-e "MAVEN_USER=${MAVEN_USER}")
 fi
-if [ -n "${MAVEN_PASSWORD:-}" ]; then
-    DOCKER_ARGS+=(-e "MAVEN_PASSWORD=${MAVEN_PASSWORD}")
+if [ -n "${MAVEN_PASSWORD:+set}" ]; then
+    export MAVEN_PASSWORD
+    DOCKER_ARGS+=(-e MAVEN_PASSWORD)
 fi
 if [ -n "${NPM_REGISTRY_URL:-}" ]; then
     DOCKER_ARGS+=(-e "NPM_REGISTRY_URL=${NPM_REGISTRY_URL}")
 fi
-if [ -n "${NPM_REGISTRY_TOKEN:-}" ]; then
-    DOCKER_ARGS+=(-e "NPM_REGISTRY_TOKEN=${NPM_REGISTRY_TOKEN}")
+if [ -n "${NPM_REGISTRY_TOKEN:+set}" ]; then
+    export NPM_REGISTRY_TOKEN
+    DOCKER_ARGS+=(-e NPM_REGISTRY_TOKEN)
 fi
 
 # Pass through Gazelle configuration if set

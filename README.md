@@ -34,15 +34,17 @@ docker run --rm -v "$(pwd):/proto-lake" \
 # 3. Add your protos under my-service/v1/, then build.
 ./protolakew build
 
-# 4. Install to local registries (~/.m2, ~/.cache/pip, npm link).
+# 4. Install Java and Python packages locally (npm publishing is skipped by default).
 ./protolakew publish
 ```
 
 After step 4, the published artifacts are usable by local builds:
 - Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>/`
 - Python: `~/.cache/pip/simple/example_my_service_proto/`
-- JavaScript/TypeScript: `~/.proto-lake/npm-packages/` (or `npm link`ed
-  if you passed `--js-target <project>`)
+- JavaScript/TypeScript publishing defaults to `skip`.
+  Set `NPM_PUBLISH_MODE=file` to copy packages to `~/.proto-lake/npm-packages/`.
+  The `link` mode runs `npm link` in the container. `--js-target <project>`
+  selects `workspace` for a project install. Use `registry` for remote publishing.
 
 ## Daily commands
 
@@ -80,11 +82,10 @@ Bundle versions are bumped automatically based on
 **Manual flag-based.** For ad-hoc publishes:
 
 ```bash
-./protolakew publish \
+REGISTRY_TOKEN="$(gcloud auth print-access-token)" ./protolakew publish \
   --maven-repo https://us-central1-maven.pkg.dev/PROJECT/maven-internal \
   --pypi-repo  https://us-central1-python.pkg.dev/PROJECT/python-internal/ \
-  --npm-registry-url https://us-central1-npm.pkg.dev/PROJECT/npm-internal/ \
-  --registry-token "$(gcloud auth print-access-token)"
+  --npm-registry-url https://us-central1-npm.pkg.dev/PROJECT/npm-internal/
 ```
 
 The bearer token maps internally to `MAVEN_USER=oauth2accesstoken` +

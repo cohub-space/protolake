@@ -31,7 +31,7 @@ build --show_progress_rate_limit=5
 build --incompatible_enable_cc_toolchain_resolution
 build --incompatible_strict_action_env
 
-# Publish genrules need filesystem access for local install
+# Run genrules locally, including those that generate Maven POMs
 build --strategy=Genrule=local
 
 # Proto compilation with protoc-gen-es needs host filesystem access
@@ -40,13 +40,14 @@ build --strategy=ProtoCompile=local
 build --action_env=PATH
 
 # Pass publishing env vars through to Bazel actions
+# Not the registry tokens: --verbose_failures can print a failed action's
+# environment and a remote cache stores each cached action's. The publish
+# targets get them at `bazel run`, which runs them in the client environment.
 build --action_env=HOME
 build --action_env=MAVEN_REPO
 build --action_env=PYPI_REPO
 build --action_env=NPM_PUBLISH_MODE
-build --action_env=REGISTRY_TOKEN
 build --action_env=NPM_REGISTRY_URL
-build --action_env=NPM_REGISTRY_TOKEN
 build --action_env=JS_TARGETS
 build --action_env=PROTOBUF_JAVA_VERSION
 build --action_env=GRPC_VERSION

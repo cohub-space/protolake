@@ -85,7 +85,7 @@ py_binary(
     deps = [":pkg_editor"],
 )
 
-# Proto-loader npm publisher (genrule tool for publishing proto-loader packages)
+# npm publisher for proto-loader packages
 py_binary(
     name = "publish_proto_loader_to_npm",
     srcs = ["publish/proto_loader_publisher_generated.py"],
