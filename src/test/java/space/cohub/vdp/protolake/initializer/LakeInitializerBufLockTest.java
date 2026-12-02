@@ -151,24 +151,36 @@ class LakeInitializerBufLockTest {
         }
     }
 
-    @Test
-    void linkedCommitRefusalPreservesIndexAndSharedConfigAndPermitsRetry() throws Exception {
-        Path main = Files.createDirectory(base.resolve("main"));
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void initializeLake_sharedWorktreeRestoresIndexOnRefusalAndCommitsOnRetry(boolean initializePrimary)
+            throws Exception {
         Path lake = base.resolve("demo");
+        Path sibling = base.resolve("sibling");
+        Path main = Files.createDirectory(initializePrimary ? lake : sibling);
+        Path linked = initializePrimary ? sibling : lake;
         git(main, "init", "-b", "primary");
         git(main, "config", "user.name", "Fixture");
         git(main, "config", "user.email", "fixture@example.invalid");
         git(main, "commit", "--allow-empty", "-m", "seed");
-        git(main, "worktree", "add", "-b", "linked", lake.toString());
+        git(main, "worktree", "add", "-b", "linked", linked.toString());
         Files.writeString(lake.resolve("notes"), "staged");
         git(lake, "add", "notes");
         Files.writeString(lake.resolve("notes"), "unstaged");
         Path hooks = Files.createDirectory(base.resolve("hooks"));
         git(main, "config", "core.hooksPath", hooks.toString());
-        Path hook = Files.writeString(hooks.resolve("pre-commit"), "#!/bin/sh\nexit 1\n");
+        Files.createLink(hooks.resolve("registered-config"), main.resolve(".git/config"));
+        Path hook = Files.writeString(hooks.resolve("pre-commit"), """
+                #!/bin/sh
+                test "$(git rev-parse --git-common-dir)/config" -ef "$(dirname "$0")/registered-config" || exit 2
+                echo "fixture refuses this commit" >&2
+                exit 1
+                """);
         assertThat(hook.toFile().setExecutable(true)).isTrue();
         Path index = Path.of(git(lake, "rev-parse", "--path-format=absolute", "--git-path", "index"));
         byte[] staged = Files.readAllBytes(index);
+        Path siblingIndex = Path.of(git(sibling, "rev-parse", "--path-format=absolute", "--git-path", "index"));
+        byte[] siblingStaged = Files.readAllBytes(siblingIndex);
         byte[] config = Files.readAllBytes(main.resolve(".git/config"));
         String head = git(main, "rev-parse", "HEAD");
 
@@ -177,11 +189,13 @@ class LakeInitializerBufLockTest {
         init.gitUserName = "Lake Author";
         init.gitUserEmail = "lake@example.invalid";
         assertThatThrownBy(() -> init.initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
-                .isInstanceOf(IOException.class).hasMessageContaining("commit");
+                .isInstanceOf(IOException.class).hasMessageContaining("fixture refuses this commit");
         assertThat(Files.readAllBytes(index)).isEqualTo(staged);
         assertThat(Files.readString(lake.resolve("notes"))).isEqualTo("unstaged");
         assertThat(git(lake, "rev-parse", "HEAD")).isEqualTo(head);
         assertThat(Files.readAllBytes(main.resolve(".git/config"))).isEqualTo(config);
+        assertThat(Files.readAllBytes(siblingIndex)).isEqualTo(siblingStaged);
+        assertThat(git(sibling, "rev-parse", "HEAD")).isEqualTo(head);
         assertThat(lake.resolve("lake.yaml")).doesNotExist();
 
         Files.delete(hook);
@@ -189,8 +203,9 @@ class LakeInitializerBufLockTest {
         assertThat(git(lake, "rev-parse", "HEAD^")).isEqualTo(head);
         assertThat(git(lake, "log", "-1", "--format=%an <%ae>")).isEqualTo("Lake Author <lake@example.invalid>");
         assertThat(git(lake, "status", "--porcelain")).isEmpty();
-        assertThat(git(main, "rev-parse", "HEAD")).isEqualTo(head);
         assertThat(Files.readAllBytes(main.resolve(".git/config"))).isEqualTo(config);
+        assertThat(Files.readAllBytes(siblingIndex)).isEqualTo(siblingStaged);
+        assertThat(git(sibling, "rev-parse", "HEAD")).isEqualTo(head);
     }
 
     private static String git(Path repo, String... args) throws Exception {
