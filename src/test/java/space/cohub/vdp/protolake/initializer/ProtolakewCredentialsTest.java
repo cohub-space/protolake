@@ -260,12 +260,16 @@ class ProtolakewCredentialsTest {
 
     private void assertEqualsFormRefused(String position, String... args) throws Exception {
         WrapperRun refused = invoke(Map.of(), List.of(), args);
-        String description = "protolakew refusal (%s), output:%n%s".formatted(position, refused.output());
-        assertThat(refused.status()).as(description).isOne();
-        assertThat(refused.events()).as(description).isEmpty();
-        assertThat(refused.output()).as(description)
-                .contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
-                .doesNotContain(REFUSAL_MARKER);
+        try {
+            assertThat(refused.status()).as("exit status").isOne();
+            assertThat(refused.events()).isEmpty();
+            assertThat(refused.output())
+                    .contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
+                    .doesNotContain(REFUSAL_MARKER);
+        } catch (AssertionError failure) {
+            throw new AssertionError("protolakew refusal (%s), output:%n%s%n%s"
+                    .formatted(position, refused.output(), failure.getMessage()), failure);
+        }
     }
 
     @Test
