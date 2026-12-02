@@ -135,8 +135,7 @@ public class LakeInitializer {
         boolean writingFirstBufLock = false;
         LakeCreationBackup saved = null;
         try {
-            Path linkedIndex = Files.isRegularFile(lakePath.resolve(".git"), LinkOption.NOFOLLOW_LINKS)
-                    ? gitCommand.linkedWorktreeIndex(lakePath) : null;
+            var worktreeIndex = gitCommand.sharedWorktreeIndex(lakePath);
             if (existing) {
                 List<String> outputs = new ArrayList<>(CREATION_OUTPUTS);
                 for (String nameToSeed : SEEDED_OUTPUTS) {
@@ -144,13 +143,13 @@ public class LakeInitializer {
                         outputs.add(nameToSeed);
                     }
                 }
-                if (linkedIndex != null) {
+                if (worktreeIndex.isPresent()) {
                     outputs.remove(".git");
                 }
                 saved = LakeCreationBackup.prepare(lakePath, outputs);
             }
             // Initialize git repository
-            if (linkedIndex == null) {
+            if (worktreeIndex.isEmpty()) {
                 gitCommand.init(lakePath);
                 gitCommand.config(lakePath, "user.name", gitUserName);
                 gitCommand.config(lakePath, "user.email", gitUserEmail);
@@ -173,12 +172,13 @@ public class LakeInitializer {
 
             // Initial git commit
             String message = "Initialize ProtoLake: " + name;
-            if (linkedIndex == null) {
+            if (worktreeIndex.isEmpty()) {
                 gitCommand.addAll(lakePath);
                 gitCommand.commit(lakePath, message);
             } else {
-                saved.preserveIndex(linkedIndex);
-                gitCommand.commitLinkedLake(lakePath, linkedIndex, gitUserName, gitUserEmail, message);
+                Path index = worktreeIndex.orElseThrow();
+                saved.preserveIndex(index);
+                gitCommand.commitWorktreeLake(lakePath, index, gitUserName, gitUserEmail, message);
             }
 
             if (saved != null) {

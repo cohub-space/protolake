@@ -7,10 +7,12 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -70,28 +72,44 @@ public class GitCommand {
         LOG.debugf("Committed with message: %s", message);
     }
 
-    /** Resolve the index of a registered linked checkout whose gitfile belongs to this lake. */
-    public Path linkedWorktreeIndex(Path lake) throws IOException {
-        String[] paths = executeGitWithOutput(lake, "rev-parse", "--path-format=absolute",
-                "--git-dir", "--git-common-dir", "--show-toplevel").stripTrailing().split("\n");
-        if (paths.length == 3) {
-            Path admin = Path.of(paths[0]).toRealPath();
-            Path common = Path.of(paths[1]).toRealPath();
+    /**
+     * Returns this checkout's index when its Git metadata is shared with other worktrees.
+     * An unrecognized gitfile cannot be backed up locally and fails before initialization.
+     */
+    public Optional<Path> sharedWorktreeIndex(Path lake) throws IOException {
+        Path dotGit = lake.resolve(".git");
+        boolean gitfile = Files.isRegularFile(dotGit, LinkOption.NOFOLLOW_LINKS);
+        // Git keeps registered siblings here, including locked or temporarily unavailable checkouts.
+        boolean sharedPrimary = Files.isDirectory(dotGit, LinkOption.NOFOLLOW_LINKS)
+                && !Files.notExists(dotGit.resolve("worktrees"), LinkOption.NOFOLLOW_LINKS);
+        if (!gitfile && !sharedPrimary) {
+            return Optional.empty();
+        }
+        Path admin = gitPath(lake, "--git-dir").toRealPath();
+        Path common = gitPath(lake, "--git-common-dir").toRealPath();
+        if (Files.isSameFile(lake, gitPath(lake, "--show-toplevel"))) {
+            if (sharedPrimary && admin.equals(common) && Files.isSameFile(common, dotGit)) {
+                return Optional.of(admin.resolve("index"));
+            }
             Path pointer = admin.resolve("gitdir");
-            if (common.resolve("worktrees").equals(admin.getParent())
-                    && Files.isSameFile(lake, Path.of(paths[2])) && Files.isRegularFile(pointer)) {
-                Path gitfile = admin.resolve(Files.readString(pointer).stripTrailing());
-                if (Files.isSameFile(gitfile, lake.resolve(".git"))) {
-                    return admin.resolve("index");
+            if (gitfile && common.resolve("worktrees").equals(admin.getParent()) && Files.isRegularFile(pointer)) {
+                Path registeredGitfile = admin.resolve(Files.readString(pointer).stripTrailing());
+                if (Files.isSameFile(registeredGitfile, dotGit)) {
+                    return Optional.of(admin.resolve("index"));
                 }
             }
         }
-        throw new IOException("Cannot protect Git metadata referenced by " + lake.resolve(".git")
+        throw new IOException("Cannot protect Git metadata referenced by " + dotGit
                 + ". Initialize in a registered linked worktree, standalone repository or new directory.");
     }
 
+    private Path gitPath(Path lake, String option) throws IOException {
+        String path = executeGitWithOutput(lake, "rev-parse", "--path-format=absolute", option);
+        return Path.of(path.substring(0, path.length() - 1));
+    }
+
     /** Stage the lake in its own worktree index and use the supplied identity only for this commit. */
-    public void commitLinkedLake(Path lake, Path index, String name, String email, String message) throws IOException {
+    public void commitWorktreeLake(Path lake, Path index, String name, String email, String message) throws IOException {
         Map<String, String> worktree = Map.of("GIT_INDEX_FILE", index.toString());
         // A split index's backing files must remain available to the saved index on rollback.
         executeGit(lake, worktree, "-c", "splitIndex.sharedIndexExpire=never", "add", "-A");
