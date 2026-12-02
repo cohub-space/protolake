@@ -1,9 +1,7 @@
 package space.cohub.vdp.protolake.initializer;
 
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -37,6 +35,7 @@ class ProtolakewCredentialsTest {
             List.of("REGISTRY_TOKEN", "MAVEN_PASSWORD", "NPM_REGISTRY_TOKEN");
     private static final String IMAGE = "ghcr.io/cohub-space/protolake:latest";
     private static final String REFUSAL_MARKER = "dummy-refusal-marker";
+    private static final String EQUALS_FORM = "--registry-token=" + REFUSAL_MARKER;
     /** Fixed, so a failure reproduces; each message names its iteration. */
     private static final long SEED = 1129L;
     private static final int ITERATIONS = 50;
@@ -196,8 +195,8 @@ class ProtolakewCredentialsTest {
 
     @Test
     void equalsForm_isRefusedBeforeAnyChild() throws Exception {
-        assertEqualsFormRefused("--local-root", tempDir.resolve("root").toString(),
-                "publish", "--registry-token=" + REFUSAL_MARKER);
+        assertEqualsFormRefused("last argument", "--local-root", tempDir.resolve("root").toString(),
+                "publish", EQUALS_FORM);
 
         Map<String, String> env = Map.of("REGISTRY_TOKEN", REFUSAL_MARKER);
         assertThat(protolakew(env, "publish").forwardedDigests()).isEqualTo(digests(env));
@@ -205,28 +204,67 @@ class ProtolakewCredentialsTest {
                 .isEqualTo(digests(env));
     }
 
-    @TestFactory
-    List<DynamicTest> equalsForm_isRefusedAsAnOperand() {
-        String operand = "--registry-token=" + REFUSAL_MARKER;
-        return List.of(
-                refusedOperand("--registry-token", operand),
-                refusedOperand("--maven-repo", operand),
-                refusedOperand("--local-root", operand),
-                refusedOperand("--pypi-repo", operand),
-                refusedOperand("--npm-registry-url", operand),
-                refusedOperand("--pull", operand),
-                refusedOperand("--js-target", operand));
+    @Test
+    void equalsForm_isRefusedAsFirstArgument() throws Exception {
+        assertEqualsFormRefused("first argument", EQUALS_FORM, "publish");
     }
 
-    private DynamicTest refusedOperand(String option, String operand) {
-        return DynamicTest.dynamicTest(option, () -> assertEqualsFormRefused(option, operand, "publish"));
+    @Test
+    void equalsForm_isRefusedAfterDoubleDash() throws Exception {
+        assertEqualsFormRefused("after --", "publish", "--", EQUALS_FORM, "--bundle", "cohub/vdp");
     }
 
-    private void assertEqualsFormRefused(String... args) throws Exception {
+    @Test
+    void equalsForm_isRefusedWithEmptyValue() throws Exception {
+        assertEqualsFormRefused("empty value", "publish", "--registry-token=", "--bundle", "cohub/vdp");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsRegistryTokenOperand() throws Exception {
+        assertRefusedOperand("--registry-token");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsMavenRepoOperand() throws Exception {
+        assertRefusedOperand("--maven-repo");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsLocalRootOperand() throws Exception {
+        assertRefusedOperand("--local-root");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsPypiRepoOperand() throws Exception {
+        assertRefusedOperand("--pypi-repo");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsNpmRegistryUrlOperand() throws Exception {
+        assertRefusedOperand("--npm-registry-url");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsPullOperand() throws Exception {
+        assertRefusedOperand("--pull");
+    }
+
+    @Test
+    void equalsForm_isRefusedAsJsTargetOperand() throws Exception {
+        assertRefusedOperand("--js-target");
+    }
+
+    private void assertRefusedOperand(String option) throws Exception {
+        assertEqualsFormRefused(option + " operand", option, EQUALS_FORM, "publish");
+    }
+
+    private void assertEqualsFormRefused(String position, String... args) throws Exception {
         WrapperRun refused = invoke(Map.of(), List.of(), args);
-        assertThat(refused.status()).as("--registry-token=VALUE exit status").isOne();
-        assertThat(refused.events()).as("children before refusal").isEmpty();
-        assertThat(refused.output()).contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
+        String description = "protolakew refusal (%s), output:%n%s".formatted(position, refused.output());
+        assertThat(refused.status()).as(description).isOne();
+        assertThat(refused.events()).as(description).isEmpty();
+        assertThat(refused.output()).as(description)
+                .contains("--registry-token=VALUE", "--registry-token VALUE", "REGISTRY_TOKEN")
                 .doesNotContain(REFUSAL_MARKER);
     }
 
