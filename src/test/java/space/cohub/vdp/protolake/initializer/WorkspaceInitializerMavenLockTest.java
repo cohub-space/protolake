@@ -25,8 +25,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * MODULE.bazel's maven.install names the lake's rules_jvm_external lock exactly
- * when the lake root holds {@code maven_install.json}, and otherwise renders as
- * it did before the lock existed. Renders MODULE.bazel without a Quarkus boot,
+ * when {@code maven_install.json} in the lake root is a regular file or a link
+ * to one, and otherwise renders as it did before the lock existed. An empty
+ * lock or no lock gets one warning. Renders MODULE.bazel without a Quarkus boot,
  * through a plain Qute engine: the strict rendering and standalone-line removal
  * it defaults to are also Quarkus's defaults, which protolake leaves unset.
  */
@@ -67,7 +68,8 @@ class WorkspaceInitializerMavenLockTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file", "empty file"})
+    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file", "empty file",
+            "link to a regular file", "link to an empty file"})
     void renderReportsMissingAndEmptyLocks(String state) throws Exception {
         Path root = Files.createDirectories(tmp.resolve("demo"));
         Path lock = root.resolve(WorkspaceInitializer.MAVEN_LOCK_FILE);
@@ -76,6 +78,11 @@ class WorkspaceInitializerMavenLockTest {
             case "dangling link" -> Files.createSymbolicLink(lock, root.resolve("missing"));
             case "regular file" -> Files.writeString(lock, "{\"version\": \"3\"}\n");
             case "empty file" -> Files.createFile(lock);
+            case "link to a regular file", "link to an empty file" -> {
+                Path linked = Files.createDirectory(root.resolve("pins")).resolve("current.json");
+                Files.writeString(linked, state.endsWith("empty file") ? "" : "{\"version\": \"3\"}\n");
+                Files.createSymbolicLink(lock, root.relativize(linked));
+            }
         }
         Lake lake = Lake.newBuilder().setName(LakeUtil.toResourceName("demo")).build();
         Logger logger = Logger.getLogger(WorkspaceInitializer.class.getName());
@@ -91,10 +98,11 @@ class WorkspaceInitializerMavenLockTest {
         }
 
         String block = mavenInstall(Files.readString(root.resolve("MODULE.bazel")));
-        if (state.equals("regular file")) {
+        // The render follows a link at the lock's path: a linked lock renders as its target does.
+        if (state.endsWith("regular file")) {
             assertThat(block).contains(LOCK_LINES);
             assertThat(warnings.size()).isZero();
-        } else if (state.equals("empty file")) {
+        } else if (state.endsWith("empty file")) {
             assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", LOCK_LINES));
             assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
                     "Lake demo: maven_install.json is empty, so its Maven artifacts are not pinned yet."

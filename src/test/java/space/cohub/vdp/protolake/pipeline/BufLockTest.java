@@ -304,10 +304,11 @@ class BufLockTest {
         BufLock.Problem missing = new BufLock.Problem("buf.lock", "buf.lock is missing");
         assertThat(missing.refusal(true)).isEqualTo("buf.lock is missing."
                 + " protolake builds against the lake's buf.lock as written and never updates it during a build:"
-                + " run ./protolakew pin in the lake (or buf dep update in the lake root) and commit buf.lock.");
+                + " run ./protolakew pin in the lake and commit the lock changes it lists"
+                + " (or run buf dep update in the lake root and commit buf.lock).");
         assertThat(missing.refusal(false)).as("a lake buf cannot build as it is").isEqualTo("buf.lock is missing."
                 + " protolake builds against the lake's buf.lock as written and never updates it during a build:"
-                + " run ./protolakew pin in the lake and commit buf.lock.");
+                + " run ./protolakew pin in the lake and commit the lock changes it lists.");
         for (boolean bufInLakeRoot : List.of(true, false)) {
             assertThat(new BufLock.Problem("buf.yaml", "buf.yaml could not be parsed (x)").refusal(bufInLakeRoot))
                     .isEqualTo("buf.yaml could not be parsed (x). protolake reads buf.yaml's deps to check that"

@@ -21,7 +21,10 @@ import space.cohub.vdp.protolake.util.buf.BufCommand;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
 import java.nio.channels.FileChannel;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -72,7 +75,8 @@ class PinCommandTest {
     private final List<String> steps = new ArrayList<>();
     private boolean resolveFails;
     private enum PinWrite {
-        COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL, DANGLING_LINK
+        COMPLETE, PARTIAL_FAILURE, NOTHING, INVALID_FORMAT, REJECT_CONTENTS, DIRECTORY, DIRECTORY_AND_FAIL, DANGLING_LINK,
+        REMOVED
     }
 
     private PinWrite write = PinWrite.COMPLETE;
@@ -476,7 +480,7 @@ class PinCommandTest {
             default -> { }
         }
         String refusal = BufLock.check(root).orElseThrow().refusal(true);
-        assertThat(refusal).contains("run ./protolakew pin in the lake");
+        assertThat(refusal).contains("run ./protolakew pin in the lake and commit the lock changes it lists");
         if (state.equals("unreadable")) {
             assertThat(refusal).contains("make it a readable file or remove it");
             Files.delete(bufLock);
@@ -588,6 +592,29 @@ class PinCommandTest {
         }
     }
 
+    @ParameterizedTest(name = "lock before the pin: {0}")
+    @ValueSource(strings = {"none", "stale"})
+    void bazelSuccessThatRemovesTheLockFailsOnReadBackAndRestoresThePriorState(String initial) throws IOException {
+        if (initial.equals("stale")) {
+            Files.writeString(lock, STALE);
+        }
+        write = PinWrite.REMOVED;
+
+        assertThat(pin()).as(output()).isEqualTo(1);
+        assertThat(steps).hasSize(3);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock
+                        + ": java.nio.file.NoSuchFileException: " + lock + "\n",
+                initial.equals("stale") ? "[protolake] Put maven_install.json back as it was before the pin."
+                        : "[protolake] The lake has no maven_install.json, as before.");
+        assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("[protolake] Pinned", "[protolake] Commit");
+        if (initial.equals("stale")) {
+            assertThat(lock).hasContent(STALE);
+        } else {
+            assertThat(lock).doesNotExist();
+        }
+    }
+
     @Test
     void unrecognizedBazelOutputRestoresThePreviousLock() throws IOException {
         Files.writeString(lock, STALE);
@@ -642,6 +669,126 @@ class PinCommandTest {
                 // Closing the last writer lets a timed-out read finish. Move the FIFO first to prevent a second open.
                 Files.move(lock, tmp.resolve("saved-fifo"));
             }
+        }
+    }
+
+    @ParameterizedTest(name = "a link to {0}")
+    @ValueSource(strings = {"a directory", "a FIFO", "a character device"})
+    void mavenLockLinkToAnythingButARegularFileIsRefusedNamingItsKind(String kind) throws Exception {
+        Path text = switch (kind) {
+            case "a directory" -> Path.of("pins");
+            case "a FIFO" -> tmp.resolve("pipe");
+            default -> Path.of("/dev/null");
+        };
+        Path target = root.resolve(text);
+        switch (kind) {
+            case "a directory" -> Files.writeString(Files.createDirectory(target).resolve("child"), "keep");
+            case "a FIFO" -> assertThat(new ProcessBuilder("mkfifo", target.toString()).start().waitFor()).isZero();
+            // A test cannot make a device, so this row stands on the one every host has.
+            default -> assertThat((int) Files.getAttribute(target, "unix:mode") & 0170000)
+                    .as("/dev/null is a character device").isEqualTo(0020000);
+        }
+        Files.createSymbolicLink(lock, text);
+        Path aside = tmp.resolve("saved-link");
+
+        try (var bothEnds = kind.equals("a FIFO")
+                ? FileChannel.open(target, StandardOpenOption.READ, StandardOpenOption.WRITE) : null) {
+            try {
+                assertTimeoutPreemptively(Duration.ofSeconds(3), () -> assertMavenLockRefused("a link to " + kind));
+            } finally {
+                // As for the FIFO itself: the link moves aside before the last writer closes.
+                Files.move(lock, aside);
+            }
+        }
+        assertThat(Files.readSymbolicLink(aside)).isEqualTo(text);
+        if (kind.equals("a directory")) {
+            assertThat(target.resolve("child")).hasContent("keep");
+        }
+        assertThat(pin()).as(output()).isZero();
+        assertThat(lock).hasContent(PINNED);
+    }
+
+    @Test
+    void socketAtMavenLockPathIsRefusedNamingItsKind() throws IOException {
+        bindSocketAt(lock);
+
+        assertMavenLockRefused("a socket");
+        Files.move(lock, tmp.resolve("saved-socket"));
+        assertThat(pin()).as(output()).isZero();
+        assertThat(lock).hasContent(PINNED);
+    }
+
+    /**
+     * Leaves a Unix-domain socket's file at {@code target}. A socket's address holds about a hundred bytes, fewer
+     * than the temporary folder's path can take, so the bind tries that folder by its absolute path, then by its
+     * path from the working directory, and last a name in the working directory, which moves into place at once.
+     */
+    private void bindSocketAt(Path target) throws IOException {
+        Path inTmp = tmp.toRealPath().resolve("s");
+        List<Path> addresses = List.of(inTmp, Path.of("").toRealPath().relativize(inTmp),
+                Path.of("pin-test-" + ProcessHandle.current().pid() + ".sock"));
+        IOException refused = new IOException("no Unix-domain socket could be bound at any of " + addresses);
+        for (Path address : addresses) {
+            try (ServerSocketChannel channel = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+                channel.bind(UnixDomainSocketAddress.of(address));
+            } catch (IOException e) {
+                refused.addSuppressed(e);
+                continue;
+            }
+            try {
+                Files.move(address, target);
+            } finally {
+                Files.deleteIfExists(address);
+            }
+            return;
+        }
+        throw refused;
+    }
+
+    static Stream<Arguments> linkedLocks() {
+        List<Arguments> cases = new ArrayList<>();
+        for (String link : List.of("a link into the lake", "a link out of the lake", "a hard link")) {
+            cases.add(Arguments.of(link, "stale", false));
+            cases.add(Arguments.of(link, "half-written", false));
+            cases.add(Arguments.of(link, "stale", true));
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "{0}, lock before the pin: {1}, pin fails: {2}")
+    @MethodSource("linkedLocks")
+    void linkedMavenLockIsWrittenThroughItsLinkAndStaysLinked(String link, String state, boolean fails)
+            throws IOException {
+        String before = state.equals("stale") ? STALE : HALF_WRITTEN;
+        Path target = link.equals("a link into the lake")
+                ? Files.createDirectory(root.resolve("pins")).resolve("current.json") : tmp.resolve("elsewhere.json");
+        Files.writeString(target, before);
+        Path text = link.equals("a link into the lake") ? root.relativize(target) : target;
+        if (link.equals("a hard link")) {
+            Files.createLink(lock, target);
+        } else {
+            Files.createSymbolicLink(lock, text);
+        }
+        write = fails ? PinWrite.PARTIAL_FAILURE : PinWrite.COMPLETE;
+
+        assertThat(pin()).as(output()).isEqualTo(fails ? 1 : 0);
+
+        // A lock pin does not recognize is emptied through the link before the first render.
+        assertThat(steps).startsWith("render, lock " + (before.equals(STALE) ? STALE : "empty"));
+        if (link.equals("a hard link")) {
+            assertThat(Files.isSymbolicLink(lock)).isFalse();
+        } else {
+            assertThat(lock).isSymbolicLink();
+            assertThat(Files.readSymbolicLink(lock)).isEqualTo(text);
+        }
+        assertThat(Files.isSameFile(lock, target)).as("one file under both names").isTrue();
+        if (fails) {
+            assertThat(target).hasContent(before);
+            assertThat(err.toString(StandardCharsets.UTF_8)).contains(
+                    "[protolake] Put maven_install.json back as it was before the pin.");
+        } else {
+            assertThat(target).hasContent(PINNED);
+            assertThat(steps).endsWith("render, lock " + PINNED);
         }
     }
 
@@ -842,6 +989,7 @@ class PinCommandTest {
                         Files.delete(lock);
                         Files.createSymbolicLink(lock, Path.of("missing.json"));
                     }
+                    case REMOVED -> Files.delete(lock);
                     case PARTIAL_FAILURE -> {
                         Files.writeString(lock, "{\"vers");
                         throw new IOException("Bazel command failed with exit code 1\n"

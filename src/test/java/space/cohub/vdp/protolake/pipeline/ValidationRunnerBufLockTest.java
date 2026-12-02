@@ -46,10 +46,11 @@ class ValidationRunnerBufLockTest {
             + "  - name: buf.build/bufbuild/protovalidate\n    commit: 511051f7f4374c3ca873b53ae68a9288\n    digest: b5:aa\n"
             + "  - name: buf.build/googleapis/googleapis\n    commit: c17df5b2beca46928cc87d5656bd5343\n    digest: b5:bb\n";
     static final String FIX = "protolake builds against the lake's buf.lock as written and never updates it during a"
-            + " build: run ./protolakew pin in the lake (or buf dep update in the lake root) and commit buf.lock.";
+            + " build: run ./protolakew pin in the lake and commit the lock changes it lists"
+            + " (or run buf dep update in the lake root and commit buf.lock).";
     /** The fix for a lake buf cannot build as it is: buf dep update would fail in its root. */
     static final String OVERLAY_FIX = "protolake builds against the lake's buf.lock as written and never updates it"
-            + " during a build: run ./protolakew pin in the lake and commit buf.lock.";
+            + " during a build: run ./protolakew pin in the lake and commit the lock changes it lists.";
 
     /** The buf.lock each P5 case holds; protovalidate is the dep that may carry a :ref. */
     enum LockState {
