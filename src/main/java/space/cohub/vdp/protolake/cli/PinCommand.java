@@ -282,8 +282,9 @@ public class PinCommand implements Runnable {
             return attributes;
         }
         if (bufLock) {
-            throw new IOException(attributes.isDirectory() ? "Is a directory"
-                    : "Expected a regular file or a link to one");
+            throw new IOException(attributes.isDirectory()
+                    ? "Is a directory (move it aside, then run ./protolakew pin again)"
+                    : "Expected a regular file or a link to one (move it aside, then run ./protolakew pin again)");
         }
         String kind = attributes.isDirectory() ? "a directory" : specialFileKind(path);
         throw mavenLockRefusal(Files.isSymbolicLink(path) ? "a link to " + kind : kind);

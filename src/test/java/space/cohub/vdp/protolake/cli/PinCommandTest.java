@@ -341,7 +341,13 @@ class PinCommandTest {
         assertThat(steps).isEmpty();
         assertThat(lock).hasContent(STALE);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(
-                "[protolake] Pin failed at " + bufLock + ": " + cause + "\n", "[protolake] Nothing was changed.");
+                "[protolake] Pin failed at " + bufLock + ": " + cause
+                        + " (move it aside, then run ./protolakew pin again)\n", "[protolake] Nothing was changed.");
+
+        Files.move(bufLock, tmp.resolve("saved-directory"));
+        assertThat(pin()).as(output()).isZero();
+        assertThat(steps).contains("buf dep update in " + root + ", buf.lock absent");
+        assertThat(bufLock).hasContent(BUF_PINNED);
     }
 
     @Test
@@ -351,7 +357,8 @@ class PinCommandTest {
         assertThat(pin()).isEqualTo(1);
         assertThat(steps).isEmpty();
         assertThat(err.toString(StandardCharsets.UTF_8)).contains("Pin failed at " + bufLock
-                + ": java.io.IOException: Expected a regular file or a link to one", "Nothing was changed.");
+                + ": java.io.IOException: Expected a regular file or a link to one"
+                + " (move it aside, then run ./protolakew pin again)\n", "Nothing was changed.");
         assertThat(bufLock).isSymbolicLink();
     }
 
