@@ -32,8 +32,8 @@ public class WorkspaceInitializer {
     private static final Logger LOG = Logger.getLogger(WorkspaceInitializer.class);
 
     /**
-     * The lake's rules_jvm_external lock, in the lake root: {@code ./protolakew pin}
-     * writes it, and MODULE.bazel names it whenever it is a regular file.
+     * The lake's rules_jvm_external lock in the lake root. {@code ./protolakew pin} writes it.
+     * See {@link #createModuleBazel(Lake)} for when MODULE.bazel names the lock.
      */
     public static final String MAVEN_LOCK_FILE = "maven_install.json";
 
@@ -166,8 +166,9 @@ public class WorkspaceInitializer {
             lock = null;
         }
         if (lock == null || !lock.isRegularFile()) {
-            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes, as the lake root has no %s. "
-                    + "Run ./protolakew pin and commit the lock changes it lists.", lakeName, MAVEN_LOCK_FILE);
+            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes because the build could not confirm that "
+                    + "%s in the lake root is a regular file. Run ./protolakew pin and commit the lock changes it lists.",
+                    lakeName, MAVEN_LOCK_FILE);
             return false;
         }
         if (lock.size() == 0) {

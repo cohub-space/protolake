@@ -68,7 +68,7 @@ class WorkspaceInitializerMavenLockTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"absent", "directory", "dangling link", "regular file", "empty file",
+    @ValueSource(strings = {"absent", "directory", "dangling link", "looping link", "regular file", "empty file",
             "link to a regular file", "link to an empty file"})
     void renderReportsMissingAndEmptyLocks(String state) throws Exception {
         Path root = Files.createDirectories(tmp.resolve("demo"));
@@ -76,6 +76,7 @@ class WorkspaceInitializerMavenLockTest {
         switch (state) {
             case "directory" -> Files.createDirectory(lock);
             case "dangling link" -> Files.createSymbolicLink(lock, root.resolve("missing"));
+            case "looping link" -> Files.createSymbolicLink(lock, lock.getFileName());
             case "regular file" -> Files.writeString(lock, "{\"version\": \"3\"}\n");
             case "empty file" -> Files.createFile(lock);
             case "link to a regular file", "link to an empty file" -> {
@@ -110,8 +111,9 @@ class WorkspaceInitializerMavenLockTest {
         } else {
             assertThat(block).isEqualTo(baseMavenInstall("4.33.5", "1.78.0", ""));
             assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
-                    "Lake demo: its Maven artifacts resolve without hashes, as the lake root has no maven_install.json."
-                            + " Run ./protolakew pin and commit the lock changes it lists.");
+                    "Lake demo: its Maven artifacts resolve without hashes because the build could not confirm that "
+                            + "maven_install.json in the lake root is a regular file. "
+                            + "Run ./protolakew pin and commit the lock changes it lists.");
         }
     }
 
