@@ -78,10 +78,12 @@ each `buf.yaml` dep resolves to; `init` writes the first one. Validation
 never updates it: when `buf.yaml` declares deps, a `buf.lock` that is
 missing, unreadable, unparseable or lacks one of them fails validation
 before buf runs, naming `./protolakew pin`.
-While `maven_install.json` exists, the lake's `MODULE.bazel` names it as
-rules_jvm_external's lock, and builds check each download from the lake's
-`@maven` repository against its recorded SHA-256. Without that lock, those
-artifacts resolve without hashes and each build logs a warning.
+While `maven_install.json` is a regular file or a link to one, the lake's
+`MODULE.bazel` names it as rules_jvm_external's lock, and builds check each
+download from the lake's `@maven` repository against its recorded SHA-256.
+Without that lock, those artifacts resolve without hashes and each build
+logs a warning. An empty lock, which an interrupted `pin` can leave, pins
+nothing yet, and each build logs a warning that names `./protolakew pin`.
 When the lake's Maven inputs change (a `lake.yaml` version, or a protolake
 image that moves them), the build fails and names `./protolakew pin`. Run
 it again and commit the changes it lists.

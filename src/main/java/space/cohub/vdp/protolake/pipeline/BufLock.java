@@ -98,7 +98,8 @@ public class BufLock {
          * and the fix. bufInLakeRoot is false for a lake that imports a
          * provided proto it does not hold: buf cannot build that lake as it
          * is, so the fix names only {@code ./protolakew pin}, which updates
-         * it in a copy.
+         * it in a copy. pin rewrites maven_install.json as well, so its route
+         * points to the changes pin lists; buf dep update writes buf.lock alone.
          */
         public String refusal(boolean bufInLakeRoot) {
             if (!LOCK_FILE.equals(file)) {
@@ -109,8 +110,8 @@ public class BufLock {
                 return cause + ". buf.yaml declares no deps. Move buf.lock aside, then build or validate again.";
             }
             return cause + ". protolake builds against the lake's buf.lock as written and never updates it during"
-                    + " a build: run ./protolakew pin in the lake"
-                    + (bufInLakeRoot ? " (or buf dep update in the lake root)" : "") + " and commit buf.lock.";
+                    + " a build: run ./protolakew pin in the lake and commit the lock changes it lists"
+                    + (bufInLakeRoot ? " (or run buf dep update in the lake root and commit buf.lock)" : "") + ".";
         }
     }
 
