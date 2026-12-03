@@ -77,8 +77,8 @@ public class InitCommand implements Runnable {
             ConsoleLine.print(System.out, "[protolake] Lake initialized at: %s",
                     LakeUtil.getLocalPath(lake, lakeInitializer.getBasePath()));
             System.out.println("[protolake] Generated protolakew wrapper script.");
-            System.out.println("[protolake] Next steps:");
-            ConsoleLine.print(System.out, "  ./protolakew create-bundle <name> --bundle-prefix <prefix>");
+            System.out.println("[protolake] From the lake directory, run:");
+            System.out.println("  ./protolakew create-bundle --name my_service");
         } catch (Exception e) {
             throw new CommandLine.ExecutionException(
                     new CommandLine(this), "Init failed: " + e.getMessage(), e);
