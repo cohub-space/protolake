@@ -69,14 +69,12 @@ class ValidationRunnerBufLockTest {
     private BufResult breakingResult = OK;
     private BufResult formatResult = OK;
     private IOException breakingFailure;
+    private Optional<String> mergeBase = Optional.of("abc123");
 
     private static final String ADVICE = "Run ./protolakew pin in the lake and commit buf.lock"
             + " and any other lock changes it lists.";
     private static final String MISSING = "Failure: \"" + GOOGLEAPIS + "\" declared in buf.yaml deps but not present"
             + " in buf.lock; run \"buf dep update\" to update the lock file";
-    private static final String BASELINE_ADVICE = "The lock failure is in baseline commit abc123."
-            + " For HEAD~1, make a new commit after the corrected lock is committed."
-            + " For the merge base with origin/main, fix the lock on main and rebase onto it.";
 
     @BeforeEach
     void setUp() throws IOException {
@@ -133,7 +131,13 @@ class ValidationRunnerBufLockTest {
 
             @Override
             public Optional<String> mergeBase(Path directory, String ref) {
-                return Optional.of("abc123");
+                return mergeBase;
+            }
+
+            @Override
+            public Optional<String> revParse(Path directory, String revision) {
+                assertThat(revision).isEqualTo("HEAD~1");
+                return Optional.of("def456");
             }
 
             @Override
@@ -169,8 +173,46 @@ class ValidationRunnerBufLockTest {
         Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
         breakingResult = new BufResult(1, List.of(), List.of(MISSING)); // buf 1.72.0, 1050
 
-        assertCommandError(validate(), "buf breaking failed with exit code 1: " + MISSING + "\n" + BASELINE_ADVICE);
+        assertCommandError(validate(), "buf breaking failed with exit code 1: " + MISSING
+                + "\nThe lock failure is in baseline commit abc123. The change that corrects the lock still fails"
+                + " this check against the old merge base until it lands on origin/main."
+                + " Once origin/main contains the corrected lock, run git rebase origin/main.");
         assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
+    @Test
+    void aParentLockFailureNamesTheCommitAndHowToMoveIt() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        mergeBase = Optional.empty();
+        breakingResult = new BufResult(1, List.of(), List.of(MISSING)); // buf 1.72.0, 1050
+
+        assertCommandError(validate(), "buf breaking failed with exit code 1: " + MISSING
+                + "\nThe lock failure is in baseline commit def456. For HEAD~1, make a new commit"
+                + " after the corrected lock is committed.");
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
+    @Test
+    void aContinuationNamingBufLockGetsNoPinAdvice() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\nbuf.lock: broken\n");
+        // buf 1.72.0, continuation-build
+        List<String> diagnostic = List.of("Failure: decode buf.yaml: yaml: unmarshal errors:",
+                "  line 2: field buf.lock not found");
+        buildResult = new BufResult(1, List.of(), diagnostic);
+
+        assertCommandError(validate(), "buf build failed with exit code 1: " + String.join("\n", diagnostic));
+        assertThat(calls).containsExactly("build lake");
+    }
+
+    @Test
+    void aFailureNamingBufLockBakGetsNoPinAdvice() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v2\nmodules:\n  - path: buf.lock.bak\n");
+        // buf 1.72.0, backup-build
+        String diagnostic = "Failure: Module \"path: \"buf.lock.bak\"\" had no .proto files";
+        buildResult = new BufResult(1, List.of(), List.of(diagnostic));
+
+        assertCommandError(validate(), "buf build failed with exit code 1: " + diagnostic);
+        assertThat(calls).containsExactly("build lake");
     }
 
     @Test
@@ -329,9 +371,10 @@ class ValidationRunnerBufLockTest {
         }
     }
 
-    @Test
-    void aBufYamlWithoutDepsAndNoLock_runsBufAsBefore() throws IOException {
-        Files.writeString(lake.resolve("buf.yaml"), "version: v1\nlint:\n  use:\n    - STANDARD\n");
+    @ParameterizedTest
+    @ValueSource(strings = {"version: v1\nlint:\n  use:\n    - STANDARD\n", "version: v1\ndeps: []\n"})
+    void aBufYamlWithoutDepsAndNoLock_runsBufAsBefore(String config) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), config);
 
         ValidationResult result = validate();
 

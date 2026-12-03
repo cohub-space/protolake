@@ -83,20 +83,23 @@ lake is still registered.
 each `buf.yaml` dep resolves to. `init` writes the first lock. Validation
 (on `build`, `publish` and `validate`) uses it as written. If the root
 `buf.yaml` declares dependencies and the lake has no `buf.lock`, validation
-asks you to run `./protolakew pin` and commit the lock changes. With a lock
-file present, buf checks that it pins each declared dependency, even an unused
+asks you to run `./protolakew pin` and commit the lock changes. With a regular
+lock file, buf checks that it pins every declared dependency, even an unused
 one. This check requires buf 1.70 or later. The image carries 1.72.0.
 Running protolake outside the image with an older buf lacks this check.
-Validation stops on a failed buf command and reports its diagnostic. When
-buf's failure line names the working tree's `buf.lock`, the error includes
-the wrapper's pin command.
+Buf decides how to handle a non-regular `buf.lock`.
+Validation stops on a failed buf command and reports its diagnostic. If a
+working-tree `Failure:` line names `buf.lock`, the wrapper's pin command
+follows the diagnostic.
 
 A lock failure during the breaking check can come from the baseline commit.
 The error identifies that commit. Its lock must pin every dependency declared
 there. When the baseline is `HEAD~1`, make a new commit after committing
 the corrected lock so the corrected commit becomes the baseline. When the
-baseline is the merge base with `origin/main`, fix the lock on main and
-rebase the branch onto that commit.
+baseline is the merge base with `origin/main`, the change that corrects the
+lock still fails this check against the old merge base until it lands on
+`origin/main`. Once `origin/main` contains the corrected lock, run
+`git rebase origin/main`.
 
 If `maven_install.json` resolves to a regular file without leaving the lake or
 following an absolute link, `MODULE.bazel` names it as rules_jvm_external's lock,

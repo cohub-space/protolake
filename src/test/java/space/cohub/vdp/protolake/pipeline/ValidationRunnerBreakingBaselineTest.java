@@ -35,19 +35,19 @@ class ValidationRunnerBreakingBaselineTest {
 
     @Test
     void measuresFromTheMergeBaseWithMain() {
-        assertThat(runnerWith(Optional.of("0123abcd"), Optional.of("ffff0000")).breakingBaseSha(Path.of("/lake")))
-            .contains("0123abcd");
+        assertThat(runnerWith(Optional.of("0123abcd"), Optional.of("ffff0000")).breakingBaseline(Path.of("/lake")))
+            .contains(new ValidationRunner.BreakingBaseline("0123abcd", true));
     }
 
     @Test
     void fallsBackToThePreviousCommitWithoutMain() {
-        assertThat(runnerWith(Optional.empty(), Optional.of("ffff0000")).breakingBaseSha(Path.of("/lake")))
-            .contains("ffff0000");
+        assertThat(runnerWith(Optional.empty(), Optional.of("ffff0000")).breakingBaseline(Path.of("/lake")))
+            .contains(new ValidationRunner.BreakingBaseline("ffff0000", false));
     }
 
     @Test
     void aShallowCheckoutHasNoBaseline() {
-        assertThat(runnerWith(Optional.empty(), Optional.empty()).breakingBaseSha(Path.of("/lake")))
+        assertThat(runnerWith(Optional.empty(), Optional.empty()).breakingBaseline(Path.of("/lake")))
             .isEmpty();
     }
 
