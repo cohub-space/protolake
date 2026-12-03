@@ -332,13 +332,16 @@ public class LakeInitializer {
         }
 
         private static boolean sameEntry(BasicFileAttributes before, BasicFileAttributes now) {
-            return before != null && before.isDirectory() == now.isDirectory()
-                    && before.fileKey() != null && before.fileKey().equals(now.fileKey())
-                    && before.creationTime().equals(now.creationTime());
+            // creationTime can report the modification time, which our own writes change.
+            return before != null && before.fileKey() != null && before.fileKey().equals(now.fileKey())
+                    && before.isDirectory() == now.isDirectory()
+                    && before.isRegularFile() == now.isRegularFile()
+                    && before.isSymbolicLink() == now.isSymbolicLink();
         }
 
-        // A change in place keeps the recorded identity. An outside writer can also
-        // supply an expected output during the renderer or buf call. Both can be removed.
+        // An edit in place keeps the file key and kind. A same-kind replacement can also match
+        // if the filesystem reuses the key. Both can be removed, as can an expected output
+        // another writer supplies during the renderer or buf call.
         // Even inside .git, the final listing is for reporting. Unrecorded children stay.
         void rollback(StringBuilder account, DeleteEntry deletion) {
             List<Path> paths = new ArrayList<>(created.keySet());
