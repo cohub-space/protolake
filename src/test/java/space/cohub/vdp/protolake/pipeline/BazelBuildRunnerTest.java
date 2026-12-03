@@ -357,7 +357,8 @@ class BazelBuildRunnerTest {
             RecordingBazel bazel = new RecordingBazel();
             BazelBuildRunner runner = runner(bazel, Map.of("PROTOLAKE_BAZEL_CONFIG", form.getKey()));
             List<String> lines = publishAll(runner, bazel, definedLake());
-            // One from the build and one from the aspect build; info, the query and the runs pass no selection.
+            // The build and aspect build each log the selection. Info passes its options silently.
+            // The query and the runs pass no selection.
             assertThat(selectionLines(lines)).as(form.getKey()).hasSize(2)
                     .allSatisfy(line -> assertThat(line).isEqualTo("INFO " + form.getValue()));
         }

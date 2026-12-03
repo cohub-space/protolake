@@ -19,10 +19,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * needs Docker and runs by hand, test/README.md). The recorder counts every PUT as an attempt
  * and a successful upload only once it stored the whole body and answered; the driver checks a
  * Bazel that a process ProtoLake started found on its PATH like ProtoLake's own invocations,
- * counts ProtoLake's report against its own invocations only, and fails a tagged request that
- * belongs to no invocation the shim recorded; and the shim, run in front of a
- * stub for the real bazel, records an invocation ProtoLake starts and one a process under it
- * starts by name, each with how it was reached.
+ * counts reports for ProtoLake's own invocations, and rejects orphan request tags. It also
+ * checks the complete selection lines. The marker controls exercise the build and publish
+ * echo forms, the byte and base64 searches, the cache verdicts and build event deletion.
+ * The shim records how both invocations reach a stub for the real Bazel.
  *
  * <p>Skipped only when {@code python3} cannot be started (the harness is stdlib-only). A
  * {@code python3} that starts and then exits non-zero, or runs past the time limit, fails the
@@ -44,7 +44,7 @@ class Rf6HarnessTest {
     }
 
     @Test
-    void theDriver_checksANestedBazelLikeProtoLakesOwn_andCountsReportsForProtoLakesOwn() throws Exception {
+    void theDriver_checksInvocationsReportsAndTags_selectionLines_andTheMarkerSearch() throws Exception {
         assertSelftestPasses("python3", "checks", TIME_LIMIT_SECONDS);
     }
 
