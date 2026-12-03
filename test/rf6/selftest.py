@@ -20,7 +20,7 @@ network beyond one loopback socket.
       process under it starts by name, and where it puts its own options
 
 Prints `RF6-SELFTEST-OK <part>` and exits 0 when every check holds, or prints each failed
-check and exits 1. Rf6HarnessTest runs the three parts in the unit suite.
+check and exits 1. Rf6HarnessTest runs recorder, checks (including markers) and shim.
 """
 
 import base64
@@ -483,7 +483,7 @@ def marker_controls(scratch):
             stack.enter_context(patch.object(run_case5, "plan", return_value=[spec]))
             if label == "echo-only" and set_aside is not None:
                 stack.enter_context(patch.object(run_case5, "set_aside_echo", observe_echo))
-            if label == "pass-body-error":
+            if label in ("pass-body-error", "pass-body-error-delete"):
                 stack.enter_context(patch.object(run_case5, "check_pass", side_effect=ValueError("fixture pass error")))
             elif stage_argv is None:
                 stack.enter_context(patch.object(run_case5, "check_pass", return_value=({"id": "p02"}, [])))
@@ -539,6 +539,9 @@ def marker_controls(scratch):
         if delete_failure:
             check(sorted(deleted) == sorted(f for f in captures if f.endswith(".bep.json")),
                   label + ": a failed delete skipped another file")
+            if setup_error is not None:
+                line = "rf6: FAIL marker: passes/p02/%s: could not delete build event file" % delete_failure
+                check(line in output.getvalue().splitlines(), label + ": delete failure was not printed")
         if stage_argv is not None:
             passes = record.get("passes", [])
             entry = passes[0] if passes else {}
@@ -642,6 +645,15 @@ def marker_controls(scratch):
         counts = result.get("marker_search", {}).get("echo_counts", {}).get("p02", {}).get(raw)
         check(counts == dict(option=4, args=2, execRequest=0, environmentVariable=0),
               label + ": staged event escaped inspection")
+
+    captures = {raw: good, "inv-2.bep.json": good}
+    result = judge("pass-body-error-delete", captures, {raw: "could not delete build event file"},
+                   setup_error="could not check pass p02", delete_failure=raw)
+    counts = result.get("marker_search", {}).get("echo_counts", {}).get("p02", {})
+    expected = dict(option=4, args=2, execRequest=0, environmentVariable=0)
+    check(counts == {filename: expected for filename in captures},
+          "pass-body-error-delete: staged events escaped inspection")
+
     with patch.object(run_case5.Run, "invoke_pass", side_effect=OSError("fixture container unavailable")):
         judge("container-error", {}, {}, setup_error="could not run the container for p02")
     judge("invalid-argv-name", {"inv-0.argv": b"build\n"}, {}, setup_error="could not read the shim captures for p02")
