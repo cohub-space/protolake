@@ -39,8 +39,23 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install the image's pinned buf
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ARG BUF_VERSION=//p' "$GITHUB_WORKSPACE/Dockerfile")
+          checksum=$(sed -n 's/^ARG BUF_SHA256_AMD64=//p' "$GITHUB_WORKSPACE/Dockerfile")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$checksum" =~ ^[0-9a-f]{64}$ ]]
+          dir=$(mktemp -d "$RUNNER_TEMP/buf.XXXXXXXX")
+          curl -fsSL "https://github.com/bufbuild/buf/releases/download/v${version}/buf-Linux-x86_64" -o "$dir/buf"
+          echo "$checksum  $dir/buf" | sha256sum -c -
+          chmod +x "$dir/buf"
+          echo "$dir" >> "$GITHUB_PATH"
+
       # Full unit + integration suite. The *IntegrationTest classes are
       # surefire-run (filesystem-only, no docker daemon needed); failsafe
       # has no *IT.java to pick up, so the default skipITs=true is inert.
       - name: Build & Test
+        env:
+          PROTOLAKE_REQUIRE_REAL_BUF: '1'
         run: mvn -B verify

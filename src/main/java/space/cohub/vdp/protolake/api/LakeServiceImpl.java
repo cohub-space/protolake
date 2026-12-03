@@ -56,7 +56,7 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             if (request.getLake().getName().isEmpty()) {
                 throw Status.INVALID_ARGUMENT
                     .withDescription("Lake name is required")
-                    .asRuntimeException();
+                    .asException();
             }
 
             String lakeId = LakeUtil.extractLakeId(request.getLake().getName());
@@ -65,7 +65,7 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             if (existing.isPresent()) {
                 throw Status.ALREADY_EXISTS
                     .withDescription("Lake already exists: " + lakeId)
-                    .asRuntimeException();
+                    .asException();
             }
 
             protolake.v1.Lake lake = lakeInitializer.initializeLake(
@@ -88,7 +88,12 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
                     .withCause(e).asRuntimeException());
         } catch (Exception e) {
             LOG.errorf(e, "Failed to create lake: %s", request.getLake().getName());
-            Status status = e instanceof BufLock.FirstLockRefusal ? Status.FAILED_PRECONDITION : Status.INTERNAL;
+            Status status = switch (e) {
+                case io.grpc.StatusException refusal -> refusal.getStatus();
+                case LakeInitializer.InvalidLakeName refusal -> Status.INVALID_ARGUMENT;
+                case BufLock.FirstLockRefusal refusal -> Status.FAILED_PRECONDITION;
+                default -> Status.INTERNAL;
+            };
             responseObserver.onError(
                 status
                     .withDescription("Failed to create lake: " + e.getMessage())

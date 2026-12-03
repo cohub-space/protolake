@@ -42,13 +42,16 @@ class ValidationRunnerRealBufLockTest {
     private Path calls;
     private ValidationRunner runner;
 
+    private static final String BUF_VERSION = "1.72.0";
+
     @BeforeEach
     void setUp() throws Exception {
+        String required = System.getenv("PROTOLAKE_REQUIRE_REAL_BUF");
         var binary = Arrays.stream(System.getenv().getOrDefault("PATH", "").split(File.pathSeparator))
                 .map(dir -> Path.of(dir, "buf").toAbsolutePath())
                 .filter(path -> Files.isRegularFile(path) && Files.isExecutable(path)).findFirst();
         if (binary.isEmpty()) {
-            skipBuf("no buf on PATH");
+            unavailableBuf("no buf on PATH", required);
         }
 
         calls = tmp.resolve("commands");
@@ -82,10 +85,10 @@ class ValidationRunnerRealBufLockTest {
             check.destroyForcibly();
         }
         String version = Files.readString(versionOutput).strip();
-        if (!"1.72.0".equals(version)) {
-            skipBuf("found " + version + " at " + binary.get());
+        if (!BUF_VERSION.equals(version)) {
+            unavailableBuf("found " + version + " at " + binary.get(), required);
         }
-        assertThat(version).isEqualTo("1.72.0");
+        assertThat(version).isEqualTo(BUF_VERSION);
         System.out.println("Testing buf " + version + " at " + binary.get());
         assertThat(Files.readAllLines(calls)).containsExactly("--version");
 
@@ -98,10 +101,20 @@ class ValidationRunnerRealBufLockTest {
         runner.gitCommand.init(lake);
     }
 
-    private static void skipBuf(String reason) {
-        String message = "Skipping ValidationRunnerRealBufLockTest: requires buf 1.72.0, " + reason;
-        System.out.println(message);
-        abort(message);
+    private static void unavailableBuf(String reason, String required) {
+        String message = "ValidationRunnerRealBufLockTest: requires buf " + BUF_VERSION + ", " + reason;
+        if ("1".equals(required)) {
+            throw new AssertionError(message);
+        }
+        System.out.println("Skipping " + message);
+        abort("Skipping " + message);
+    }
+
+    @Test
+    void requiredBufFailsWithTheReason() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> unavailableBuf("no buf on PATH", "1"))
+                .isInstanceOf(AssertionError.class)
+                .hasMessage("ValidationRunnerRealBufLockTest: requires buf " + BUF_VERSION + ", no buf on PATH");
     }
 
     private static String quote(Path path) {

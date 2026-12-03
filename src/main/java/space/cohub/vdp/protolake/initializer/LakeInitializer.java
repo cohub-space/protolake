@@ -39,6 +39,7 @@ import java.util.Set;
 @ApplicationScoped
 public class LakeInitializer {
     private static final Logger LOG = Logger.getLogger(LakeInitializer.class);
+    private static final String FIRST_LOCK_PROTO = "protolake_init_input.proto";
     static final List<String> CREATION_DIRECTORIES = List.of("bundles", "common");
     static final List<String> CREATION_OUTPUTS = List.of("lake.yaml", ".git", "README.md", "buf.lock");
     static final List<String> WORKSPACE_OUTPUTS = List.of("MODULE.bazel", "BUILD.bazel",
@@ -120,9 +121,8 @@ public class LakeInitializer {
         Path lakePath = LakeUtil.getLocalPath(lake, basePath);
 
         Creation creation = new Creation(lakePath);
-        creation.checkDestination();
+        List<Path> roots = creation.checkDestination();
         boolean creatingBufConfig = attributes(lakePath.resolve("buf.yaml")) == null;
-        List<Path> roots = creatingBufConfig ? List.of(lakePath) : BufLock.firstLockModuleRoots(lakePath);
         try {
             creation.ensureDirectory(lakePath);
             // Two callers can pass preflight together. Only one can reserve lake.yaml.
@@ -162,6 +162,8 @@ public class LakeInitializer {
 
     /** A caller can retry creation after clearing the conflicting entries. */
     public static final class CreationConflict extends IOException {
+        private final Set<Path> entries;
+
         CreationConflict(Path lake, Set<Path> entries) {
             super("Cannot create lake at " + lake + ". These entries are in the way: " + entries
                     + ". An interrupted init or a DeleteLake that kept files can leave these entries."
@@ -169,6 +171,7 @@ public class LakeInitializer {
                     + " Move the named entries aside, then run init or CreateLake again."
                     + " Or copy your proto sources and buf.yaml, if present, into an empty lake folder"
                     + " and create there.");
+            this.entries = entries;
         }
     }
 
@@ -215,12 +218,12 @@ public class LakeInitializer {
             return names;
         }
 
-        void checkDestination() throws IOException {
+        List<Path> checkDestination() throws IOException {
             Set<Path> conflicts = new LinkedHashSet<>();
             Set<Path> blocked = new LinkedHashSet<>();
             var root = attributes(lake);
             if (root == null) {
-                return;
+                return List.of(lake);
             }
             if (!root.isDirectory() || !Files.isExecutable(lake)) {
                 throw new CreationConflict(lake, Set.of(lake));
@@ -250,9 +253,31 @@ public class LakeInitializer {
                     conflicts.add(path);
                 }
             }
+            Set<Path> roots = new LinkedHashSet<>();
+            try {
+                if (attributes(lake.resolve("buf.yaml")) == null) {
+                    roots.add(lake);
+                } else {
+                    for (Path module : BufLock.firstLockModuleRoots(lake)) {
+                        roots.add(module.toRealPath());
+                    }
+                }
+            } catch (BufLock.FirstLockRefusal e) {
+                // Report existing output conflicts first, even when the module config also needs repair.
+                if (conflicts.isEmpty()) {
+                    throw e;
+                }
+            }
+            for (Path module : roots) {
+                Path proto = module.resolve(FIRST_LOCK_PROTO);
+                if (attributes(proto) != null) {
+                    conflicts.add(proto);
+                }
+            }
             if (!conflicts.isEmpty()) {
                 throw new CreationConflict(lake, conflicts);
             }
+            return List.copyOf(roots);
         }
 
         void ensureDirectory(Path directory) throws IOException {
@@ -374,18 +399,23 @@ public class LakeInitializer {
                 }
             }
             account.append("\nRemoved: ").append(removed);
+            Set<Path> unrecorded = new LinkedHashSet<>();
             try {
                 if (attributes(lake) != null) {
                     Files.walkFileTree(lake, new SimpleFileVisitor<>() {
                         @Override
                         public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attr) {
-                            left.putIfAbsent(path, "not recorded as created by this run");
+                            if (!left.containsKey(path)) {
+                                unrecorded.add(path);
+                            }
                             return FileVisitResult.CONTINUE;
                         }
 
                         @Override
                         public FileVisitResult visitFile(Path path, BasicFileAttributes attr) {
-                            left.putIfAbsent(path, "not recorded as created by this run");
+                            if (!left.containsKey(path)) {
+                                unrecorded.add(path);
+                            }
                             return FileVisitResult.CONTINUE;
                         }
 
@@ -408,10 +438,17 @@ public class LakeInitializer {
                 account.append("\nCould not list remaining entries at ").append(lake).append(": ").append(e);
             }
             left.forEach((path, reason) -> account.append("\nLeft ").append(path).append(" (").append(reason).append(")."));
-            account.append("\nCorrect the cause above before retrying lake creation.");
-            if (!left.isEmpty()) {
-                account.append(" If the lake folder remains, move it aside or choose a new lake path.")
-                        .append(" Copy in any proto sources and buf.yaml you want to keep.");
+            if (!unrecorded.isEmpty()) {
+                account.append("\nKept entries not recorded as created by this run: ").append(unrecorded);
+            }
+            account.append("\nCorrect the cause above. ");
+            try {
+                checkDestination();
+                account.append("Retry lake creation in the same place.");
+            } catch (CreationConflict e) {
+                account.append("Move these entries aside, then retry lake creation in the same place: ").append(e.entries);
+            } catch (IOException | RuntimeException e) {
+                account.append("Could not check the destination for retry: ").append(e.getMessage());
             }
         }
     }
@@ -422,13 +459,15 @@ public class LakeInitializer {
         Exception failure = null;
         try {
             for (Path root : roots) {
-                Path proto = Files.createTempFile(root, "protolake_init_", ".proto");
-                creation.record(proto);
-                protos.add(proto);
-                String imports = creatingBufConfig
-                        ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
-                        : "";
-                Files.writeString(proto, "syntax = \"proto3\";\n" + imports, LinkOption.NOFOLLOW_LINKS);
+                Path proto = root.resolve(FIRST_LOCK_PROTO);
+                try (var writer = Files.newBufferedWriter(proto, java.nio.file.StandardOpenOption.CREATE_NEW)) {
+                    creation.record(proto);
+                    protos.add(proto);
+                    String imports = creatingBufConfig
+                            ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
+                            : "";
+                    writer.write("syntax = \"proto3\";\n" + imports);
+                }
             }
             try (var record = creation.observeLock()) {
                 try {
@@ -693,14 +732,16 @@ public class LakeInitializer {
      * @throws IllegalArgumentException if the name contains invalid characters
      */
     private void validateLakeName(String name) {
-        if (name == null || name.isEmpty()) {
-            throw new IllegalArgumentException("Lake name cannot be null or empty");
+        if (name == null || !name.matches("^[a-zA-Z0-9_-]+$")) {
+            throw new InvalidLakeName(name);
         }
-        
-        // Check if name only contains alphanumeric, hyphens, and underscores
-        if (!name.matches("^[a-zA-Z0-9_-]+$")) {
-            throw new IllegalArgumentException(
-                "Lake name can only contain alphanumeric characters, hyphens, and underscores: " + name);
+    }
+
+    /** The requested lake name violates the initializer's naming rule. */
+    public static final class InvalidLakeName extends IllegalArgumentException {
+        private InvalidLakeName(String name) {
+            super(name == null || name.isEmpty() ? "Lake name cannot be null or empty"
+                    : "Lake name can only contain alphanumeric characters, hyphens, and underscores: " + name);
         }
     }
 }

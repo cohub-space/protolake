@@ -94,6 +94,36 @@ class LakeCreationServiceTest {
     }
 
     @Test
+    void emptyNameIsInvalid() {
+        Reply<Lake> reply = new Reply<>();
+        service.createLake(CreateLakeRequest.getDefaultInstance(), reply);
+        assertThat(reply.status().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(reply.status().getDescription()).isEqualTo("Failed to create lake: INVALID_ARGUMENT: Lake name is required");
+    }
+
+    @Test
+    void registeredLakeAlreadyExists() {
+        Lake lake = Lake.newBuilder().setName("lakes/demo").setLakePrefix(base.toString()).build();
+        when(storage.getLake("demo")).thenReturn(Optional.of(lake));
+        Reply<Lake> reply = new Reply<>();
+        service.createLake(CreateLakeRequest.newBuilder().setLake(lake).build(), reply);
+        assertThat(reply.status().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+        assertThat(reply.status().getDescription()).isEqualTo("Failed to create lake: ALREADY_EXISTS: Lake already exists: demo");
+        assertThat(base.resolve("demo")).doesNotExist();
+    }
+
+    @Test
+    void refusedLakeNameIsInvalid() {
+        Lake lake = Lake.newBuilder().setName("lakes/bad.name").setLakePrefix(base.toString()).build();
+        Reply<Lake> reply = new Reply<>();
+        service.createLake(CreateLakeRequest.newBuilder().setLake(lake).build(), reply);
+        assertThat(reply.status().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(reply.status().getDescription()).isEqualTo("Failed to create lake: Lake name can only contain"
+                + " alphanumeric characters, hyphens, and underscores: bad.name");
+        assertThat(base.resolve("bad.name")).doesNotExist();
+    }
+
+    @Test
     void unreadableBufConfigIsAPrecondition() throws IOException {
         Lake lake = Lake.newBuilder().setName("lakes/demo").setLakePrefix(base.toString()).build();
         Path dir = Files.createDirectory(base.resolve("demo"));
