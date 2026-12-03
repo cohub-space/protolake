@@ -21,7 +21,8 @@ and answered in the control, and no attempt from the read profile as rendered. P
 ProtoLake's report, once for each invocation it started itself that can build, naming only
 the forwarded variables; the selection line. A request the recorder counted outside those
 checks fails the run: one tagged for an invocation the shim did not record, a tagged one no
-pass's read returned, one with no tag in a pass's read. Markers are random per run and planted only for the variables a pass forwards.
+pass's read returned, one with no tag in a pass's read. Markers are random per run and
+planted only for the variables a pass forwards.
 For Bazel 8.5.1 build and run, the driver checks the raw build events and keeps no build
 event file once a pass ends. It searches for marker bytes and standard base64 in the
 events and other captures. Other encodings are outside the search. In the three echo
@@ -83,6 +84,14 @@ LOCAL_RUNNERS = ("linux-sandbox", "processwrapper-sandbox", "local", "sandbox", 
 
 class SetupError(Exception):
     pass
+
+
+@contextmanager
+def setup_step(reason):
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise SetupError(reason) from error
 
 
 # --- what a build of the fixture lake passes, per selection and forwarding state ---------
@@ -306,11 +315,12 @@ def set_aside_echo(event, command, markers, forwarded, counts):
         field(request, "shouldExec", bool)
         seen = set()
         for entry in field(request, "environmentVariable", list):
-            if not isinstance(entry, dict) or entry.keys() != {"name", "value"}:
+            # ProtoJSON omits the bytes field for an empty value.
+            if not isinstance(entry, dict) or entry.keys() not in ({"name"}, {"name", "value"}):
                 raise ValueError("unclassified execRequest environment entry")
             decoded = []
             for key in ("name", "value"):
-                encoded = field(entry, key, str)
+                encoded = field(entry, key, str) if key in entry else ""
                 try:
                     data = base64.b64decode(encoded, validate=True)
                 except ValueError:
@@ -769,7 +779,8 @@ class Run:
     def counts(self, pass_id):
         done = self.call(["exec", self.recorder, "curl", "-fsS",
                           "http://127.0.0.1:8080/__rf6/counts?pass=" + pass_id])
-        return json.loads(done.stdout.decode())["counts"]
+        with setup_step("recorder counts for %s are not valid JSON" % (pass_id or "the final read")):
+            return json.loads(done.stdout.decode())["counts"]
 
     @contextmanager
     def pass_folder(self, pid):
@@ -795,16 +806,17 @@ class Run:
             requested = {}
             kept.mkdir()
             try:
-                code = self.invoke_pass(spec, raw)
-                # Refuse special files before any cache check follows a path in staging.
-                for _ in capture_files(raw):
-                    pass
-                invocations = read_invocations(raw)
-                requested = {i["bep"]: i["command"] for i in invocations if i["command"] in BUILD_COMMANDS
-                             and i["via"] in ("protolake", "path") and (i["ordinal"] or 0) > 0}
-                yield raw, code, (raw / "protolake.log").read_text(errors="replace").splitlines()
-            except (OSError, ValueError) as error:
-                raise SetupError("could not read the shim captures for " + pid) from error
+                with setup_step("could not run the container for " + pid):
+                    code = self.invoke_pass(spec, raw)
+                with setup_step("could not read the shim captures for " + pid):
+                    # Refuse special files before any cache check follows a path in staging.
+                    for _ in capture_files(raw):
+                        pass
+                    invocations = read_invocations(raw)
+                    requested = {i["bep"]: i["command"] for i in invocations if i["command"] in BUILD_COMMANDS
+                                 and i["via"] in ("protolake", "path") and (i["ordinal"] or 0) > 0}
+                    log_lines = (raw / "protolake.log").read_text(errors="replace").splitlines()
+                yield raw, code, log_lines
             finally:
                 def listing_failure(error):
                     self.capture_failures.append("passes/%s: could not enumerate shim captures" % pid)
@@ -974,7 +986,8 @@ def main():
             if spec["network"] is None:
                 spec["network"] = run.network
             print("rf6: %s %s %s %s" % (spec["id"], spec["role"], spec["selection"], spec["state"]), flush=True)
-            with run.run_pass(spec) as (pass_dir, code, log_lines):
+            with setup_step("could not check pass " + spec["id"]), run.run_pass(spec) as result:
+                pass_dir, code, log_lines = result
                 if spec["role"] == "warmup":
                     if code != 0:
                         raise SetupError("the warm-up pass failed (passes/p00/protolake.log)")
@@ -985,7 +998,8 @@ def main():
                 counts_file = pass_dir / "recorder-counts.json"
                 if counts_file.exists():
                     raise SetupError("the shim captures already contain recorder-counts.json for " + spec["id"])
-                counts_file.write_text(json.dumps(counts, indent=1, sort_keys=True))
+                with setup_step("could not write recorder-counts.json for " + spec["id"]):
+                    counts_file.write_text(json.dumps(counts, indent=1, sort_keys=True))
                 unattributed = [r for r in counts if r["invocation"] == "-"]
                 entry, failures = check_pass(spec, pass_dir, code, counts, log_lines)
                 entry["unattributed_requests_so_far"] = total(unattributed)

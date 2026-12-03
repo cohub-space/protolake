@@ -226,7 +226,7 @@ def run_pass(scratch, pid, state, invocations, log_lines, stray=(), selection="n
 def checks_part(scratch):
     own = [(argv, "protolake", False, []) for argv in OWN]
     nested = (["run", "//:gazelle", NO_UPLOAD], "path", False, [])
-    # The gazelle wrapper's own runs before p4f2-01: no option, uploads on, an upload attempted.
+    # A nested gazelle run with uploads enabled attempts a PUT without the no-upload option.
     nested_bare = (["run", "//:gazelle"], "path", True, [("PUT", "attempt")])
     label = "invocation 7 (gazelle, nested)"
 
@@ -406,7 +406,7 @@ def marker_controls(scratch):
 
     def judge(label, captures, reasons, unreadable=None, unrequested=(), recorder_rows=(), unlistable=False,
               publish_invocation=False, stage_argv=None, cache_failure=None, delete_failure=None,
-              extra_reasons=()):
+              extra_reasons=(), setup_error=None):
         root = scratch / label
         args = SimpleNamespace(out=str(root), docker="unused", image="unused", repo_cache_volume=None,
                                gazelle_source=None, pass_timeout=1)
@@ -434,6 +434,8 @@ def marker_controls(scratch):
             return real_unlink(path, *args, **kwargs)
 
         def capture(args, **kwargs):
+            if label == "recorder-invalid-json" and args[0] == "exec":
+                return SimpleNamespace(stdout=b"not JSON")
             mount = next(arg for arg in args if arg.endswith(":/rf6-out"))
             folder = pathlib.Path(mount[:-len(":/rf6-out")])
             for filename, data in captures.items():
@@ -451,6 +453,9 @@ def marker_controls(scratch):
         real_open = pathlib.Path.open
 
         def open_capture(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode")
+            if label == "counts-write" and path.name == "recorder-counts.json" and mode == "w":
+                raise PermissionError("fixture write denied")
             if path.name == unreadable and args[:1] == ("rb",):
                 raise PermissionError("fixture read denied")
             return real_open(path, *args, **kwargs)
@@ -471,12 +476,16 @@ def marker_controls(scratch):
             for method in ("inspect_image", "make_tls", "setup", "cleanup"):
                 stack.enter_context(patch.object(run, method, return_value=None))
             stack.enter_context(patch.object(run, "call", capture))
-            stack.enter_context(patch.object(run, "counts", side_effect=lambda pid: list(recorder_rows) if pid else []))
+            if label != "recorder-invalid-json":
+                stack.enter_context(patch.object(run, "counts",
+                                                side_effect=lambda pid: list(recorder_rows) if pid else []))
             stack.enter_context(patch.object(run_case5, "Run", return_value=run))
             stack.enter_context(patch.object(run_case5, "plan", return_value=[spec]))
             if label == "echo-only" and set_aside is not None:
                 stack.enter_context(patch.object(run_case5, "set_aside_echo", observe_echo))
-            if stage_argv is None:
+            if label == "pass-body-error":
+                stack.enter_context(patch.object(run_case5, "check_pass", side_effect=ValueError("fixture pass error")))
+            elif stage_argv is None:
                 stack.enter_context(patch.object(run_case5, "check_pass", return_value=({"id": "p02"}, [])))
             stack.enter_context(patch.object(sys, "argv", ["rf6", "--out", str(root), "--image", "unused"]))
             stack.enter_context(patch.object(pathlib.Path, "open", open_capture))
@@ -492,7 +501,12 @@ def marker_controls(scratch):
         record = json.loads(text)
         failures = record.get("marker_search", {}).get("matches", [])
         print("RF6-MARKER %s %s" % (label, "reject" if code else "accept"))
-        check(code == (1 if reasons or cache_failure else 0), label + ": incorrect driver exit code")
+        if setup_error is None:
+            check(code == (1 if reasons or cache_failure else 0), label + ": incorrect driver exit code")
+        else:
+            check(code == 2, label + ": incorrect setup exit code")
+            check(record.get("setup_error") == setup_error and "rf6: setup error: " + setup_error in output.getvalue(),
+                  label + ": incorrect setup reason")
         expected_reasons = list(reasons.items()) + list(extra_reasons)
         check(len(failures) == len(expected_reasons) and all(
             any(filename in f and reason in f for f in failures) for filename, reason in expected_reasons),
@@ -539,6 +553,7 @@ def marker_controls(scratch):
                 check(not has_marker(path.read_bytes()), label + ": retained marker in " + path.name)
         check(all(path.name == "recorder-counts-final.json" for path in (root / "work").iterdir()),
               label + ": raw shim captures were kept")
+        return record
 
     judge("echo-only", {raw: good, publish_file: encode(publish_events)}, {}, publish_invocation=True)
 
@@ -554,6 +569,23 @@ def marker_controls(scratch):
     ]:
         judge_exec(label, exec_event([(key, value)]), "unexpected " + reason)
     one = exec_event([("RF6_PASS", "p02")])
+    empty = exec_event([("RF6_EMPTY", "")])
+    del empty["execRequest"]["environmentVariable"][0]["value"]
+    with patch.object(run_case5, "marker_names", wraps=run_case5.marker_names) as search:
+        result = judge("exec-name-only", {publish_file: encode([empty])}, {}, publish_invocation=True)
+    check(any(call.args[0] == b"RF6_EMPTY=" for call in search.call_args_list),
+          "exec-name-only: the marker search did not receive the empty assignment")
+    counts = result.get("marker_search", {}).get("echo_counts", {}).get("p02", {}).get(publish_file)
+    check(counts == dict(option=0, args=0, execRequest=1, environmentVariable=1),
+          "exec-name-only: incorrect event or entry count")
+
+    event = copy.deepcopy(empty)
+    event["execRequest"]["environmentVariable"][0]["extra"] = "unused"
+    judge_exec("exec-name-extra", event, "unclassified execRequest environment entry")
+    event = copy.deepcopy(one)
+    del event["execRequest"]["environmentVariable"][0]["name"]
+    judge_exec("exec-value-only", event, "unclassified execRequest environment entry")
+
     for key in ("argv", "workingDirectory", "environmentVariableToClear"):
         event = copy.deepcopy(one)
         value = b64("a/" + marker + "/z")
@@ -601,6 +633,18 @@ def marker_controls(scratch):
     judge("unrequested-encoded", {publish_file: late}, {publish_file: "line 1 (progress) holds " + name},
           unrequested=[publish_file])
     judge("after-bad-line", {raw: b"{\n" + late}, {raw: "line 2 (progress) holds " + name})
+
+    # Each setup failure goes through main. The body failures still inspect the requested file.
+    for label, reason in (("recorder-invalid-json", "recorder counts for p02 are not valid JSON"),
+                          ("counts-write", "could not write recorder-counts.json for p02"),
+                          ("pass-body-error", "could not check pass p02")):
+        result = judge(label, {raw: good}, {}, setup_error=reason)
+        counts = result.get("marker_search", {}).get("echo_counts", {}).get("p02", {}).get(raw)
+        check(counts == dict(option=4, args=2, execRequest=0, environmentVariable=0),
+              label + ": staged event escaped inspection")
+    with patch.object(run_case5.Run, "invoke_pass", side_effect=OSError("fixture container unavailable")):
+        judge("container-error", {}, {}, setup_error="could not run the container for p02")
+    judge("invalid-argv-name", {"inv-0.argv": b"build\n"}, {}, setup_error="could not read the shim captures for p02")
 
     # A complete, otherwise passing pass through main. The second version changes
     # one cache address. Both must still record the metrics read from the raw files.
