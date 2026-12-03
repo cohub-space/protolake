@@ -34,12 +34,14 @@ import java.util.regex.Pattern;
  * on a copy that holds that proto too (ProvidedProtoOverlay), since buf
  * resolves imports only from the lake and its buf.yaml deps. buf resolves
  * those deps from the lake's buf.lock, which validation reads as written and
- * never updates: a lock that does not pin every dep is refused before buf
- * runs (BufLock).
+ * never updates. {@link BufLock} defines which references validation checks before buf runs.
  */
 @ApplicationScoped
 public class ValidationRunner {
     private static final Logger LOG = Logger.getLogger(ValidationRunner.class);
+
+    private static final String PIN_ADVICE = "If buf.lock needs an unchecked dependency, run ./protolakew pin"
+            + " in the lake and commit the lock changes it lists.";
 
     // Pattern to parse buf lint output
     private static final Pattern BUF_LINT_PATTERN = Pattern.compile(
@@ -69,8 +71,7 @@ public class ValidationRunner {
      * Validates an entire lake.
      *
      * When skipValidation is true, all checks are skipped and the phase is marked as SKIPPED.
-     * Otherwise, checks that the lake's buf.lock pins every buf.yaml dep, failing with that
-     * one refusal and no buf command when it does not (BufLock#check), then runs buf against
+     * Otherwise, runs {@link BufLock#check(Path)} and returns any refusal before running buf against
      * all proto files in the lake, checking for:
      * - Compilation errors
      * - Lint violations
@@ -122,6 +123,7 @@ public class ValidationRunner {
 
         List<String> logs = new ArrayList<>();
         List<ValidationError> errors = new ArrayList<>();
+        List<String> unchecked = new ArrayList<>();
         ProvidedProtoOverlay overlay = null;
 
         if (Files.exists(lakePath.resolve(BufLock.WORKSPACE_FILE))) {
@@ -137,8 +139,9 @@ public class ValidationRunner {
         try {
             List<String> provided = ProvidedProtoOverlay.neededImports(lakePath, CohubApiModule.IMPORT_PATHS);
 
-            // Before any buf command, so none resolves a dep that buf.lock does not pin.
-            java.util.Optional<BufLock.Problem> lockProblem = BufLock.check(lakePath);
+            java.util.Optional<BufLock.Problem> lockProblem = BufLock.check(lakePath, unchecked::add);
+            unchecked.forEach(LOG::warn);
+            logs.addAll(unchecked);
             if (lockProblem.isPresent()) {
                 String refusal = lockProblem.get().refusal(provided.isEmpty());
                 logs.add(refusal);
@@ -211,6 +214,16 @@ public class ValidationRunner {
                         .build());
                 String errorSummary = String.format("Validation failed with %d errors",
                     errors.stream().filter(e -> e.getSeverity() == ValidationError.Severity.ERROR).count());
+                if (!unchecked.isEmpty()) {
+                    errors.add(ValidationError.newBuilder()
+                            .setFile(BufLock.LOCK_FILE)
+                            .setType(ValidationError.Type.DEPENDENCY)
+                            .setSeverity(ValidationError.Severity.INFO)
+                            .setMessage(PIN_ADVICE)
+                            .build());
+                    logs.add(PIN_ADVICE);
+                    errorSummary += ". " + PIN_ADVICE;
+                }
                 validationStatus.setErrorMessage(errorSummary);
             }
 
@@ -235,11 +248,35 @@ public class ValidationRunner {
                 .setErrorMessage("Validation failed: " + e.getMessage())
                 .addAllLogLines(logs);
 
+            if (e instanceof BufFailure failure) {
+                throw new IOException(unchecked.isEmpty() ? "Validation failed" : "Validation failed. " + PIN_ADVICE,
+                        failure.getCause());
+            }
             throw new IOException("Validation failed", e);
         } finally {
             if (overlay != null) {
                 closeQuietly(overlay);
             }
+        }
+    }
+
+    @FunctionalInterface
+    private interface BufInvocation {
+        List<String> run() throws IOException;
+    }
+
+    // Git and overlay preparation can also throw. Only a failed buf invocation gets lock advice.
+    private static final class BufFailure extends IOException {
+        BufFailure(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    private static List<String> bufOutput(BufInvocation invocation) throws BufFailure {
+        try {
+            return invocation.run();
+        } catch (IOException failure) {
+            throw new BufFailure(failure);
         }
     }
 
@@ -249,7 +286,7 @@ public class ValidationRunner {
     private List<ValidationError> runBufBuild(Path directory, List<String> logs) throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> buildErrors = bufCommand.build(directory);
+        List<String> buildErrors = bufOutput(() -> bufCommand.build(directory));
         if (!buildErrors.isEmpty()) {
             String errorMessage = String.join("\n", buildErrors);
             logs.add("Compilation errors found:\n" + errorMessage);
@@ -272,7 +309,7 @@ public class ValidationRunner {
             throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> lintOutput = bufCommand.lint(directory, excluded);
+        List<String> lintOutput = bufOutput(() -> bufCommand.lint(directory, excluded));
         for (String line : lintOutput) {
             ValidationError error = parseBufLintLine(line);
             if (error != null) {
@@ -314,13 +351,13 @@ public class ValidationRunner {
         java.util.Optional<ProvidedProtoOverlay.BreakingInputs> provided = ProvidedProtoOverlay.breakingInputs(
             directory, gitCommand, baseline.get(), cohubApiModule.path(), CohubApiModule.IMPORT_PATHS);
         if (provided.isEmpty()) {
-            breakingOutput = bufCommand.breaking(directory, gitRefInput(baseline.get()));
+            breakingOutput = bufOutput(() -> bufCommand.breaking(directory, gitRefInput(baseline.get())));
         } else {
             ProvidedProtoOverlay.BreakingInputs inputs = provided.get();
             try {
                 logs.add("buf breaking compares against " + baseline.get() + ", both sides holding "
                     + String.join(", ", inputs.providedPaths()) + " (the baseline the protolake image's copy)");
-                breakingOutput = bufCommand.breaking(inputs.input(), inputs.against().toString());
+                breakingOutput = bufOutput(() -> bufCommand.breaking(inputs.input(), inputs.against().toString()));
             } finally {
                 closeQuietly(inputs);
             }
@@ -386,7 +423,7 @@ public class ValidationRunner {
     private List<ValidationError> runBufFormat(Path directory, List<String> logs) throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> formatOutput = bufCommand.format(directory, true);
+        List<String> formatOutput = bufOutput(() -> bufCommand.format(directory, true));
         if (!formatOutput.isEmpty()) {
             errors.add(ValidationError.newBuilder()
                 .setType(ValidationError.Type.LINT)

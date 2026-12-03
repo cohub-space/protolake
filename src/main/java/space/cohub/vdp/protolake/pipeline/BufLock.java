@@ -27,28 +27,25 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * A lake's buf.lock, which pins the commit each buf.yaml dep resolves to.
- * Validation builds against the lock as written and refuses, before buf
- * runs, a lock missing a declared module name ({@link #check}). Only lake
- * creation and {@code ./protolakew pin} rewrite the lock ({@link #update}).
+ * Validation uses the lock as written. Only lake creation and
+ * {@code ./protolakew pin} rewrite it ({@link #update}).
  *
- * <p>The check reads the lake root's buf.yaml, v1 or v2, whose {@code deps}
- * list module names, {@code <remote>/<owner>/<repository>}, each with an
- * optional {@code :<ref>}; and its buf.lock, v1 (each {@code deps} entry
- * names its module by {@code remote}, {@code owner} and {@code repository})
- * or v2 (by {@code name}). The check looks for the module name before any
- * {@code :} in the lock entries. Buf checks the module configuration and
- * lock format when it runs. This preflight has the following limits:
+ * <p>The preflight compares root buf.yaml deps with v1 lock entries
+ * ({@code remote}, {@code owner}, {@code repository}) or v2 entries ({@code name}).
+ * Buf checks the module configuration and lock format when it runs.
  * <ul>
- *   <li>each direct dep needs a matching lock entry, even when no proto imports it.
- *       Buf 1.56 can build a module with unused deps and no lock. Transitive entries
- *       are buf dep update's to write;</li>
- *   <li>a dep's {@code :<ref>} is not compared with its locked commit;</li>
- *   <li>names are case-sensitive. The check trims Unicode White_Space from both ends of a
- *       declared reference before removing its ref. A leading U+200B or U+FEFF in the
- *       registry hostname is refused. Lock names are compared as written;</li>
+ *   <li>only plain {@code remote/owner/repository} references, optionally followed by
+ *       {@code :ref}, are checked ({@link #PLAIN_REFERENCE}). Names match case-sensitively
+ *       as written. The ref is not compared with the locked commit;</li>
+ *   <li>each plain direct dep needs a matching entry even when unused. Other references
+ *       are reported and left to buf. With buf 1.56 an unused dep can pass without a pin,
+ *       while an import that buf cannot resolve fails. Transitive entries are buf dep update's to write;</li>
  *   <li>module names in lock entries must be strings. For example, buf accepts an
  *       unquoted numeric repository such as {@code 123};</li>
  *   <li>the check compares names only. Buf rejects a v1 lock entry missing its commit,
@@ -56,7 +53,7 @@ import java.util.Set;
  *       and a buf.yaml missing its version (including an empty file). These can pass this check;</li>
  *   <li>a buf.lock of another version (buf's older v1beta1, or none) is refused as unparseable;</li>
  *   <li>a YAML alias, a merge key ({@code <<}) or a second document is refused;</li>
- *   <li>a buf.yaml with no deps needs no lock for this check. Buf still reads an existing
+ *   <li>without plain deps this check skips the lock contents. Buf still reads an existing
  *       lock and rejects malformed content;</li>
  *   <li>both inputs, when present, must be regular files or links to regular files;</li>
  *   <li>only the root's buf.yaml and buf.lock are read: a buf workspace
@@ -74,7 +71,10 @@ public class BufLock {
     static final String WORKSPACE_FILE = "buf.work.yaml";
 
     static final String WORKSPACE_WARNING = "The lake root holds " + WORKSPACE_FILE + ", a buf workspace: protolake"
-            + " checks only that the root's " + LOCK_FILE + " pins every dep in the root's " + CONFIG_FILE;
+            + " checks only that the root's " + LOCK_FILE + " pins plain deps in the root's " + CONFIG_FILE;
+
+    private static final Pattern PLAIN_REFERENCE = Pattern.compile(
+            "([A-Za-z0-9.-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?::[A-Za-z0-9._-]+)?");
 
     // A repeated key and a second document are refused, never read as one of their values.
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
@@ -103,7 +103,7 @@ public class BufLock {
          */
         public String refusal(boolean bufInLakeRoot) {
             if (!LOCK_FILE.equals(file)) {
-                return cause + ". protolake reads buf.yaml's deps to check that buf.lock pins each one:"
+                return cause + ". protolake reads buf.yaml's deps to check their plain module names against buf.lock:"
                         + " correct buf.yaml, then build or validate again.";
             }
             if (!lockRequired) {
@@ -123,9 +123,8 @@ public class BufLock {
      * it does not hold is updated in a ProvidedProtoOverlay copy and the lock
      * written back ({@link ProvidedProtoOverlay#copyLockBack()}).
      *
-     * @return the module names buf.yaml declares as deps, each of which the
-     *         lock now pins; empty when it declares none
-     * @throws IOException when the update fails, or the lock it leaves does not pin every dep
+     * @return the plain module names confirmed in the updated lock
+     * @throws IOException when the update or its lock check fails
      */
     public Set<String> update(Path lake) throws IOException {
         List<String> provided = ProvidedProtoOverlay.neededImports(lake, CohubApiModule.IMPORT_PATHS);
@@ -140,7 +139,7 @@ public class BufLock {
                 ValidationRunner.closeQuietly(overlay);
             }
         }
-        Inspection read = inspect(lake);
+        Inspection read = inspect(lake, System.out::println);
         if (read.problem() != null) {
             throw new IOException("buf dep update exited 0, but " + read.problem().cause());
         }
@@ -148,17 +147,19 @@ public class BufLock {
     }
 
     /**
-     * Whether the lake root's buf.lock pins every dep its buf.yaml declares:
-     * empty when it does. With no declared deps a missing lock passes, and a
-     * present lock must resolve to a regular file. Buf checks its contents.
+     * Checks the root lock and reports references left to buf. An empty result allows validation to proceed.
      */
     public static Optional<Problem> check(Path lake) {
-        return Optional.ofNullable(inspect(lake).problem());
+        return check(lake, System.out::println);
+    }
+
+    static Optional<Problem> check(Path lake, Consumer<String> notice) {
+        return Optional.ofNullable(inspect(lake, notice).problem());
     }
 
     /**
      * Finds module directories that can hold the temporary inputs for the first lock.
-     * A configuration that restricts input paths needs its own sources for the update.
+     * Unrecognized input restrictions leave the choice of sources to the lake.
      */
     public static List<Path> firstLockModuleRoots(Path lake) throws IOException {
         lake = lake.toRealPath();
@@ -168,17 +169,24 @@ public class BufLock {
                     + ". Initialize a separate lake with the default layout, then copy your workspace and sources"
                     + " into it and run ./protolakew pin.");
         }
+        Path configFile = lake.resolve(CONFIG_FILE);
         JsonNode config;
         try {
-            config = parse(Files.readAllBytes(regularFile(lake.resolve(CONFIG_FILE))));
+            config = parse(Files.readAllBytes(regularFile(configFile)));
         } catch (FormatException e) {
             throw new IOException("Correct buf.yaml before lake creation: " + e.getMessage(), e);
+        } catch (IOException e) {
+            throw new IOException("Could not read " + configFile + " (" + e + "). Supply a readable buf.yaml"
+                    + " or a link to one and retry creation.", e);
         }
         if (config == null) {
             return List.of(lake);
         }
         JsonNode modules = config.path("modules");
-        if (config.path("build").has("roots") || config.path("build").has("excludes")) {
+        JsonNode build = config.path("build");
+        boolean templateLayout = modules.isMissingNode() && "v1".equals(config.path("version").textValue())
+                && templateExcludes(build.path("excludes"));
+        if (build.has("roots") || (build.has("excludes") && !templateLayout)) {
             return List.of();
         }
         if (modules.isMissingNode()) {
@@ -204,6 +212,19 @@ public class BufLock {
         return roots;
     }
 
+    // The v1 template excludes only siblings of the temporary proto placed at the lake root.
+    private static boolean templateExcludes(JsonNode excludes) {
+        if (!excludes.isArray()) {
+            return false;
+        }
+        for (JsonNode entry : excludes) {
+            if (!entry.isTextual() || !Set.of("google/", "bazel-*", ".bazel/").contains(entry.textValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Whether content parses as a buf.lock the check reads (v1 or v2), whatever it pins. */
     public static boolean isLock(byte[] content) {
         try {
@@ -214,24 +235,26 @@ public class BufLock {
         }
     }
 
-    /** buf.yaml's deps, and the problem when there is one (then the deps are not all known). */
+    /** Plain module names on success, or the problem that prevents the check from completing. */
     private record Inspection(Set<String> deps, Problem problem) {}
 
-    private static Inspection inspect(Path lake) {
-        Set<String> deps;
+    private static Inspection inspect(Path lake, Consumer<String> notice) {
+        Set<String> references;
         try {
-            deps = declaredDeps(parse(Files.readAllBytes(regularFile(lake.resolve(CONFIG_FILE)))));
+            references = declaredReferences(parse(Files.readAllBytes(regularFile(lake.resolve(CONFIG_FILE)))));
         } catch (FormatException e) {
             return refused(CONFIG_FILE, "buf.yaml could not be parsed (" + e.getMessage() + ")");
         } catch (IOException e) {
             return refused(CONFIG_FILE, "buf.yaml could not be read (" + e
                     + "); supply a readable buf.yaml or a link to one");
         }
-        for (String module : deps) {
-            if (module.startsWith("\u200b") || module.startsWith("\ufeff")) {
-                String escaped = String.format("\\u%04x", (int) module.charAt(0));
-                return refused(CONFIG_FILE, printable(module) + " has an invalid registry hostname: remove "
-                        + escaped + " from the beginning of the hostname in buf.yaml");
+        Set<String> deps = new LinkedHashSet<>();
+        for (String reference : references) {
+            Matcher plain = PLAIN_REFERENCE.matcher(reference);
+            if (plain.matches()) {
+                deps.add(plain.group(1));
+            } else {
+                notice.accept("protolake did not check buf.yaml dependency " + printable(reference) + " against buf.lock.");
             }
         }
         byte[] content;
@@ -246,7 +269,7 @@ public class BufLock {
                     : refused(LOCK_FILE, "buf.lock is missing, and buf.yaml declares " + names(deps));
         } catch (IOException e) {
             String cause = "buf.lock could not be read (" + e + ")";
-            if (deps.isEmpty()) {
+            if (references.isEmpty()) {
                 return new Inspection(deps, new Problem(LOCK_FILE, cause, false));
             }
             return refused(LOCK_FILE, cause + "; make it a readable file or remove it");
@@ -282,8 +305,8 @@ public class BufLock {
         return new Inspection(Set.of(), new Problem(file, cause));
     }
 
-    /** buf.yaml's deps by module name, each without its {@code :<ref>}. */
-    private static Set<String> declaredDeps(JsonNode root) throws FormatException {
+    /** The distinct dependency strings as decoded from buf.yaml, in declaration order. */
+    private static Set<String> declaredReferences(JsonNode root) throws FormatException {
         Set<String> deps = new LinkedHashSet<>();
         List<JsonNode> entries = list(root, "deps");
         for (int i = 0; i < entries.size(); i++) {
@@ -291,27 +314,9 @@ public class BufLock {
             if (!dep.isTextual()) {
                 throw new FormatException("deps entry " + (i + 1) + " is " + describe(dep) + ", not a module name");
             }
-            String module = trimReference(dep.textValue());
-            int ref = module.indexOf(':');
-            deps.add(ref < 0 ? module : module.substring(0, ref));
+            deps.add(dep.textValue());
         }
         return deps;
-    }
-
-    private static String trimReference(String reference) {
-        int start = 0;
-        int end = reference.length();
-        while (start < end && isReferenceSpace(reference.charAt(start))) {
-            start++;
-        }
-        while (end > start && isReferenceSpace(reference.charAt(end - 1))) {
-            end--;
-        }
-        return reference.substring(start, end);
-    }
-
-    private static boolean isReferenceSpace(char c) {
-        return Character.isSpaceChar(c) || (c >= '\t' && c <= '\r') || c == '\u0085';
     }
 
     /** The module names a buf.lock pins. */

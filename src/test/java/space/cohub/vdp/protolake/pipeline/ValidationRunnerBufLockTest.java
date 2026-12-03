@@ -1,5 +1,6 @@
 package space.cohub.vdp.protolake.pipeline;
 
+import org.jboss.logmanager.formatters.PatternFormatter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -16,19 +17,24 @@ import space.cohub.vdp.protolake.model.ValidationResult;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
 import space.cohub.vdp.protolake.util.git.GitCommand;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.logging.Logger;
+import java.util.logging.StreamHandler;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Validation builds against the lake's buf.lock as written: it refuses, with
- * one error and before any buf command, a lock that cannot pin every buf.yaml
+ * one error and before any buf command, a lock that cannot pin every plain buf.yaml
  * dep, and otherwise runs buf as before, never {@code buf dep update}, leaving
  * buf.lock byte-identical. Plain JUnit; hand-written BufCommand and GitCommand
  * stand in for buf and git.
@@ -81,6 +87,12 @@ class ValidationRunnerBufLockTest {
     private Path lake;
     private final List<String> calls = new ArrayList<>();
     private ValidationRunner runner;
+    private List<String> buildOutput = List.of();
+    private IOException breakingFailure;
+
+    private static final String PORT = "bsr.corp.example:8443/acme/common";
+    private static final String ADVICE = "If buf.lock needs an unchecked dependency, run ./protolakew pin"
+            + " in the lake and commit the lock changes it lists.";
 
     @BeforeEach
     void setUp() throws IOException {
@@ -100,7 +112,7 @@ class ValidationRunnerBufLockTest {
             @Override
             public List<String> build(Path directory) {
                 calls.add("build " + where(directory));
-                return List.of();
+                return buildOutput;
             }
 
             @Override
@@ -110,8 +122,11 @@ class ValidationRunnerBufLockTest {
             }
 
             @Override
-            public List<String> breaking(Path directory, String against) {
+            public List<String> breaking(Path directory, String against) throws IOException {
                 calls.add("breaking " + where(directory));
+                if (breakingFailure != null) {
+                    throw breakingFailure;
+                }
                 return List.of();
             }
 
@@ -192,6 +207,85 @@ class ValidationRunnerBufLockTest {
         }
     }
 
+    static Stream<Arguments> uncheckedReferences() {
+        return Stream.of(Arguments.of(PORT, PORT),
+                Arguments.of("buf.build /acme/common", "\"buf.build /acme/common\""),
+                Arguments.of("\\u200b" + GOOGLEAPIS, "\"\\u200b" + GOOGLEAPIS + "\""));
+    }
+
+    @ParameterizedTest
+    @MethodSource("uncheckedReferences")
+    void validationNamesAnUncheckedReferenceOnceAndRunsBuf(String reference, String printed) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps:\n  - \"" + reference + "\"\n");
+
+        String notice = "protolake did not check buf.yaml dependency " + printed + " against buf.lock.";
+        Logger logger = Logger.getLogger(ValidationRunner.class.getName());
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        StreamHandler handler = new StreamHandler(output, new PatternFormatter("%s%n"));
+        logger.addHandler(handler);
+        ValidationResult result;
+        try {
+            result = validate();
+        } finally {
+            logger.removeHandler(handler);
+            handler.close();
+        }
+
+        assertThat(output.toString(StandardCharsets.UTF_8).lines().filter(line -> line.contains(printed)).toList())
+                .containsExactly(notice);
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.getErrors().getErrors()).isEmpty();
+        assertThat(result.getMetadata().getPhaseStatuses().getValidation().getLogLinesList()).containsExactly(notice);
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake", "format lake");
+        assertThat(lake.resolve("buf.lock")).doesNotExist();
+    }
+
+    @Test
+    void anUncheckedReferenceDoesNotHideAMissingPlainDep() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + PORT + "\n  - " + GOOGLEAPIS + "\n");
+        Files.writeString(lake.resolve("buf.lock"), "version: v1\n");
+
+        ValidationResult result = validate();
+
+        assertThat(calls).isEmpty();
+        assertThat(errors(result)).singleElement().satisfies(error -> assertThat(error.getMessage())
+                .isEqualTo("buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares. " + FIX));
+        assertThat(result.getMetadata().getPhaseStatuses().getValidation().getLogLinesList())
+                .containsExactly("protolake did not check buf.yaml dependency " + PORT + " against buf.lock.",
+                        errors(result).get(0).getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aBufBuildFailureGetsPinAdviceOnlyAfterAnUncheckedReference(boolean unchecked) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + (unchecked ? PORT : GOOGLEAPIS) + "\n");
+        Files.writeString(lake.resolve("buf.lock"), LOCK_V1);
+        buildOutput = List.of("demo.proto: import could not be resolved");
+
+        ValidationResult result = validate();
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(errors(result)).singleElement().satisfies(error ->
+                assertThat(error.getMessage()).isEqualTo(buildOutput.get(0)));
+        List<String> messages = result.getErrors().getErrors().stream().map(ValidationError::getMessage).toList();
+        assertThat(messages).isEqualTo(unchecked ? List.of(buildOutput.get(0), ADVICE) : buildOutput);
+        assertThat(result.getMetadata().getPhaseStatuses().getValidation().getErrorMessage())
+                .isEqualTo("Validation failed with 1 errors" + (unchecked ? ". " + ADVICE : ""));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aThrownBreakingFailureKeepsTheCauseAndConditionalPinAdvice(boolean unchecked) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + (unchecked ? PORT : GOOGLEAPIS) + "\n");
+        Files.writeString(lake.resolve("buf.lock"), LOCK_V1);
+        breakingFailure = new IOException("buf breaking could not compare against .git#ref=abc123: registry unavailable");
+
+        IOException failure = assertThrows(IOException.class, this::validate);
+        assertThat(failure.getCause()).isSameAs(breakingFailure);
+        assertThat(failure.getMessage()).isEqualTo(unchecked ? "Validation failed. " + ADVICE : "Validation failed");
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
     @Test
     void aBufYamlWithoutDepsAndNoLock_runsBufAsBefore() throws IOException {
         Files.writeString(lake.resolve("buf.yaml"), "version: v1\nlint:\n  use:\n    - STANDARD\n");
@@ -235,7 +329,7 @@ class ValidationRunnerBufLockTest {
         assertThat(errors(result)).singleElement().satisfies(error -> {
             assertThat(error.getFile()).isEqualTo("buf.yaml");
             assertThat(error.getMessage()).isEqualTo("buf.yaml could not be parsed (deps is the number 0, not a list)."
-                    + " protolake reads buf.yaml's deps to check that buf.lock pins each one: correct buf.yaml,"
+                    + " protolake reads buf.yaml's deps to check their plain module names against buf.lock: correct buf.yaml,"
                     + " then build or validate again.");
         });
     }
@@ -278,7 +372,7 @@ class ValidationRunnerBufLockTest {
         assertThat(result.getErrors().getErrors()).singleElement().satisfies(warning -> {
             assertThat(warning.getSeverity()).isEqualTo(ValidationError.Severity.WARNING);
             assertThat(warning.getMessage()).isEqualTo("The lake root holds buf.work.yaml, a buf workspace:"
-                    + " protolake checks only that the root's buf.lock pins every dep in the root's buf.yaml");
+                    + " protolake checks only that the root's buf.lock pins plain deps in the root's buf.yaml");
         });
     }
 

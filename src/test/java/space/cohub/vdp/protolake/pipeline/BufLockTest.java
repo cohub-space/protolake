@@ -29,10 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
- * How the lock check reads buf.yaml and buf.lock: every value it cannot read
- * as a module name or a lock entry is refused by name, never read as no deps
- * or as a pin; and how the update rewrites the lock and reads it back. Plain
- * JUnit; a hand-written BufCommand stands in for buf.
+ * Exercises the lock reader and the after-update check with a stand-in for buf.
  */
 class BufLockTest {
 
@@ -76,6 +73,47 @@ class BufLockTest {
         assertThat(BufLock.firstLockModuleRoots(relativeBase.resolve("demo"))).containsExactly(project.toRealPath());
     }
 
+    @Test
+    void templateExcludesLeaveTheRootAvailableForTheFirstLock() throws IOException {
+        String template = Files.readString(Path.of("src/main/resources/templates/buf/buf.yaml.tmpl"));
+        int build = template.indexOf("\nbuild:\n");
+        assertThat(build).isNotNegative();
+        String config = "version: v1" + template.substring(build);
+        assertThat(config).contains("\n  excludes:\n    - ");
+        write("buf.yaml", config);
+        assertThat(BufLock.firstLockModuleRoots(lake)).containsExactly(lake.toRealPath());
+
+        write("buf.yaml", config.stripTrailing() + "\n    - .\n");
+        assertThat(BufLock.firstLockModuleRoots(lake)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"directory", "fifo", "dangling link"})
+    void firstLockNamesTheUnreadableConfigAndAcceptsItsReplacement(String kind) throws Exception {
+        Path config = lake.toRealPath().resolve("buf.yaml");
+        String cause = "expected a regular file or a link to one";
+        switch (kind) {
+            case "directory" -> Files.createDirectory(config);
+            case "fifo" -> assertThat(new ProcessBuilder("mkfifo", config.toString()).start().waitFor()).isZero();
+            case "dangling link" -> {
+                Files.createSymbolicLink(config, Path.of("missing"));
+                cause = "dangling symbolic link to missing";
+            }
+            default -> throw new AssertionError(kind);
+        }
+        String message = "Could not read " + config + " (java.io.IOException: " + cause
+                + "). Supply a readable buf.yaml or a link to one and retry creation.";
+        try (var unblock = kind.equals("fifo") ? FileChannel.open(config, StandardOpenOption.READ,
+                StandardOpenOption.WRITE) : null) {
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () ->
+                    assertThatThrownBy(() -> BufLock.firstLockModuleRoots(lake))
+                            .isInstanceOf(IOException.class).hasMessage(message));
+        }
+        Files.delete(config);
+        write("buf.yaml", "version: v1\n");
+        assertThat(BufLock.firstLockModuleRoots(lake)).containsExactly(lake.toRealPath());
+    }
+
     static Stream<Arguments> configs() {
         return Stream.of(
                 // name, buf.yaml, the cause it is refused with (null: no deps, or read as buf reads it)
@@ -90,14 +128,11 @@ class BufLockTest {
                 Arguments.of("entry a mapping", "version: v1\ndeps:\n  - a: b\n", "buf.yaml could not be parsed (deps entry 1 is a mapping, not a module name)"),
                 Arguments.of("entry a boolean", "version: v1\ndeps:\n  - false\n", "buf.yaml could not be parsed (deps entry 1 is the boolean false, not a module name)"),
                 Arguments.of("entry .5", "version: v1\ndeps:\n  - .5\n", "buf.yaml could not be parsed (deps entry 1 is the number 0.5, not a module name)"),
-                Arguments.of("entry with a U+2212 minus", "version: v1\ndeps:\n  - \u22121\n", "buf.lock does not pin \u22121, which buf.yaml declares"),
                 Arguments.of("a repeated key", CONFIG + "deps:\n  - x/y/z\n", "buf.yaml could not be parsed (line \u2026: Duplicate field 'deps' for"),
                 Arguments.of("a repeated dep", CONFIG + "  - " + GOOGLEAPIS + "\n", null),
                 Arguments.of("another letter case", "version: v1\ndeps:\n  - buf.build/GoogleAPIs/googleapis\n", "buf.lock does not pin buf.build/GoogleAPIs/googleapis, which buf.yaml declares"),
-                Arguments.of("a U+2028 in a quoted name", "version: v1\ndeps:\n  - \"" + GOOGLEAPIS + "\u2028\"\n", null),
                 // SnakeYAML ends a plain scalar at U+2028, a YAML 1.1 line break.
                 Arguments.of("a U+2028 after a plain name", "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\u2028\n", null),
-                Arguments.of("an escaped lone surrogate", "version: v1\ndeps:\n  - \"buf.build/x/\\ud800\"\n", "buf.lock does not pin \"buf.build/x/\\ud800\", which buf.yaml declares"),
                 Arguments.of("tab indentation", "version: v1\ndeps:\n\t- " + GOOGLEAPIS + "\n", "buf.yaml could not be parsed (line \u2026: while scanning for the next token found character '\\t(TAB)'"),
                 Arguments.of("a tab before a comment", "version: v1\ndeps:\n  - " + GOOGLEAPIS + "\t# pinned\n", null),
                 Arguments.of("CRLF line ends", CONFIG.replace("\n", "\r\n"), null),
@@ -126,60 +161,53 @@ class BufLockTest {
     @ParameterizedTest
     @ValueSource(ints = {0x09, 0x0b, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
             0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000})
-    void paddedReferencesUseTheCleanLockName(int space) throws IOException {
+    void paddedReferencesAreReportedAsDecodedByYaml(int space) throws IOException {
         String escaped = String.format("\\u%04x", space);
-        List<String> references = new ArrayList<>(List.of("\"" + escaped + GOOGLEAPIS + escaped + "\"",
-                "\"" + escaped + GOOGLEAPIS + ":main" + escaped + "\""));
+        String printed = space == ' ' ? " " : escaped;
+        for (String ref : List.of(GOOGLEAPIS, GOOGLEAPIS + ":main")) {
+            assertUnchecked("\"" + escaped + ref + escaped + "\"", "\"" + printed + ref + printed + "\"");
+        }
         if (Character.getType(space) == Character.SPACE_SEPARATOR) {
-            references.add((char) space + GOOGLEAPIS + (char) space);
-        }
-        for (String reference : references) {
-            write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, reference));
-            write("buf.lock", "version: v1\n");
-            var missing = BufLock.check(lake).orElseThrow();
-            assertThat(missing.cause()).isEqualTo("buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares");
-            assertThat(missing.refusal(true)).contains("run ./protolakew pin in the lake");
-
-            assertThat(update(new ArrayList<>(), LOCK, null).update(lake)).containsExactly(GOOGLEAPIS);
-            assertThat(BufLock.check(lake)).isEmpty();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"\\u200b", "\\ufeff"})
-    void zeroWidthCharactersAndInteriorSpacesRemainPartOfTheName(String escaped) throws IOException {
-        write("buf.lock", LOCK);
-        for (String name : List.of(GOOGLEAPIS + escaped,
-                GOOGLEAPIS.replace("googleapis/", "google\\u2003apis/"))) {
-            write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, "\"" + name + "\""));
-            assertThat(BufLock.check(lake).orElseThrow().cause()).contains("buf.lock does not pin \"" + name + "\"");
+            String bare = (char) space + GOOGLEAPIS + (char) space;
+            if (space == ' ') {
+                write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, bare));
+                write("buf.lock", "version: v1\n");
+                var missing = BufLock.check(lake).orElseThrow();
+                assertThat(missing.cause()).isEqualTo("buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares");
+                assertThat(missing.refusal(true)).contains("run ./protolakew pin in the lake");
+            } else {
+                assertUnchecked(bare, "\"" + escaped + GOOGLEAPIS + escaped + "\"");
+            }
         }
     }
 
     @ParameterizedTest
     @ValueSource(ints = {0x200b, 0xfeff})
-    void removingLeadingZeroWidthCharacterRepairsInvalidRegistry(int code) throws IOException {
-        char mark = (char) code;
+    void zeroWidthMarksAreNamedWhereverTheyOccur(int code) throws IOException {
         String escaped = String.format("\\u%04x", code);
-        for (boolean quoted : List.of(false, true)) {
-            for (boolean both : List.of(false, true)) {
-                String name = mark + GOOGLEAPIS + (both ? mark : "");
-                String value = quoted ? "\"" + name.replace(String.valueOf(mark), escaped) + "\"" : name;
-                write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, value));
-                write("buf.lock", LOCK);
-                var problem = BufLock.check(lake).orElseThrow();
-                assertThat(problem.file()).isEqualTo("buf.yaml");
-                assertThat(problem.refusal(true)).contains("invalid registry hostname", "remove " + escaped)
-                        .doesNotContain("protolakew pin");
-                String repaired = name.substring(1);
-                write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, "\"" + repaired + "\""));
-                if (both) {
-                    assertThat(BufLock.check(lake).orElseThrow().file()).isEqualTo("buf.lock");
-                } else {
-                    assertThat(BufLock.check(lake)).isEmpty();
-                }
-            }
+        for (String reference : List.of(escaped + GOOGLEAPIS, GOOGLEAPIS + escaped, escaped + GOOGLEAPIS + escaped)) {
+            String quoted = "\"" + reference + "\"";
+            assertUnchecked(quoted, quoted);
+            assertUnchecked(reference.replace(escaped, Character.toString(code)), quoted);
         }
+    }
+
+    @Test
+    void otherNonPlainScalarsAreNamedWithoutReinterpretingThem() throws IOException {
+        assertUnchecked("\u22121", "\u22121");
+        assertUnchecked("\"buf.build/x/\\ud800\"", "\"buf.build/x/\\ud800\"");
+        assertUnchecked("\"" + GOOGLEAPIS + "\u2028\"", "\"" + GOOGLEAPIS + "\\u2028\"");
+        assertUnchecked("\"buf.build/google\\u2003apis/googleapis\"", "\"buf.build/google\\u2003apis/googleapis\"");
+    }
+
+    private void assertUnchecked(String yamlValue, String printed) throws IOException {
+        write("buf.yaml", ONE_DEP.replace(GOOGLEAPIS, yamlValue));
+        List<String> notices = new ArrayList<>();
+        assertThat(BufLock.check(lake, notices::add)).isEmpty();
+        assertThat(notices).containsExactly("protolake did not check buf.yaml dependency " + printed + " against buf.lock.");
+        List<Path> ran = new ArrayList<>();
+        assertThat(update(ran, LOCK, null).update(lake)).isEmpty();
+        assertThat(ran).containsExactly(lake);
     }
 
     static Stream<Arguments> locks() {
@@ -311,8 +339,8 @@ class BufLockTest {
                 + " run ./protolakew pin in the lake and commit the lock changes it lists.");
         for (boolean bufInLakeRoot : List.of(true, false)) {
             assertThat(new BufLock.Problem("buf.yaml", "buf.yaml could not be parsed (x)").refusal(bufInLakeRoot))
-                    .isEqualTo("buf.yaml could not be parsed (x). protolake reads buf.yaml's deps to check that"
-                            + " buf.lock pins each one: correct buf.yaml, then build or validate again.");
+                    .isEqualTo("buf.yaml could not be parsed (x). protolake reads buf.yaml's deps to check their"
+                            + " plain module names against buf.lock: correct buf.yaml, then build or validate again.");
         }
     }
 
