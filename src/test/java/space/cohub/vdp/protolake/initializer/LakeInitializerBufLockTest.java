@@ -39,12 +39,15 @@ class LakeInitializerBufLockTest {
             + "    commit: c17df5b2beca46928cc87d5656bd5343\n"
             + "  - remote: buf.build\n    owner: bufbuild\n    repository: protovalidate\n"
             + "    commit: 511051f7f4374c3ca873b53ae68a9288\n";
-    private static final String RETRY = "Correct the cause above before retrying lake creation.";
+    private static final String RETRY = "Correct the cause above. Retry lake creation in the same place.";
+    private static final String MOVE = "Correct the cause above. Move these entries aside, then retry lake creation in the same place: ";
+    private static final String TEMP_NAME = "protolake_init_input.proto";
 
     @TempDir
     Path base;
 
     private final List<String> steps = new ArrayList<>();
+    private Path snapshot;
     private boolean updateFails;
     private boolean foreignFile;
     private boolean replaceReadme;
@@ -103,7 +106,9 @@ class LakeInitializerBufLockTest {
         expectedLock = "version: v2\n";
         updateFails = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
-                .hasMessageContaining("First buf.lock update failed").hasMessageContaining("Left " + api.resolve("notes") + " (not recorded as created by this run)");
+                .hasMessageContaining("First buf.lock update failed")
+                .satisfies(error -> assertKept(error, api.resolve("notes"), lake.resolve("buf.yaml")))
+                .hasMessageNotContaining("\nLeft ").hasMessageEndingWith(RETRY);
         assertThat(lake.resolve("lake.yaml")).doesNotExist();
         assertThat(Files.readString(lake.resolve("buf.yaml"))).isEqualTo(config);
         assertThat(Files.readString(api.resolve("notes"))).isEqualTo("keep these bytes");
@@ -112,6 +117,81 @@ class LakeInitializerBufLockTest {
         initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), "");
         assertThat(steps).contains("git commit Initialize ProtoLake: demo");
         assertThat(Files.readString(api.resolve("notes"))).isEqualTo("keep these bytes");
+    }
+
+    @Test
+    void interruptedModuleInputsAreNamedAndKeptOutOfTheFirstCommit() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        module = "api";
+        Files.createDirectory(lake.resolve(module));
+        Files.writeString(lake.resolve("buf.yaml"), "version: v2\nmodules: [{path: api}, {path: other}]\n");
+        Files.createDirectory(lake.resolve("other"));
+        originalProto = Files.writeString(lake.resolve("api/mine.proto"), "syntax = \"proto3\";\n");
+        snapshot = base.resolve("interrupted");
+        initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+        Files.move(lake, base.resolve("completed"));
+        Files.move(snapshot, lake);
+        snapshot = null;
+        steps.clear();
+
+        var conflicts = List.of(lake.resolve("lake.yaml"), lake.resolve("README.md"),
+                lake.toRealPath().resolve("api/" + TEMP_NAME), lake.toRealPath().resolve("other/" + TEMP_NAME));
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(LakeInitializer.CreationConflict.class)
+                .hasMessageContaining("These entries are in the way: " + conflicts)
+                .hasMessageContaining("Move the named entries aside, then run init or CreateLake again.");
+        assertThat(steps).isEmpty();
+        Path aside = Files.createDirectory(base.resolve("aside"));
+        for (Path path : conflicts) {
+            Path saved = aside.resolve(lake.toRealPath().relativize(path.toRealPath()));
+            Files.createDirectories(saved.getParent());
+            Files.move(path, saved);
+        }
+        initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(steps).endsWith("git add all, buf.lock present", "git commit Initialize ProtoLake: demo");
+        assertThat(Files.readString(originalProto)).isEqualTo("syntax = \"proto3\";\n");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"file", "link", "directory"})
+    void anotherWritersTemporaryNameIsKeptBeforeAndAfterPreflight(String kind) throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        Path proto = lake.resolve(TEMP_NAME);
+        Path target = Files.writeString(base.resolve("outside"), "original");
+        switch (kind) {
+            case "file" -> Files.writeString(proto, "mine");
+            case "link" -> Files.createSymbolicLink(proto, target);
+            case "directory" -> Files.createDirectory(proto);
+            default -> throw new AssertionError(kind);
+        }
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(LakeInitializer.CreationConflict.class)
+                .hasMessageContaining("These entries are in the way: [" + proto + "]");
+        assertThat(steps).isEmpty();
+        Path saved = Files.move(proto, base.resolve("saved"));
+        LakeInitializer init = initializer();
+        WorkspaceInitializer renderer = init.workspaceInitializer;
+        init.workspaceInitializer = new WorkspaceInitializer() {
+            @Override
+            public void initializeWorkspace(Lake rendering) throws IOException {
+                renderer.initializeWorkspace(rendering);
+                Files.move(saved, proto);
+            }
+        };
+        assertThatThrownBy(() -> init.initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .hasRootCauseInstanceOf(java.nio.file.FileAlreadyExistsException.class)
+                .hasMessageEndingWith(MOVE + List.of(proto));
+        assertThat(steps).containsExactly("render buf.yaml");
+        switch (kind) {
+            case "file" -> assertThat(Files.readString(proto)).isEqualTo("mine");
+            case "link" -> assertThat(Files.readSymbolicLink(proto)).isEqualTo(target);
+            case "directory" -> assertThat(Files.isDirectory(proto, LinkOption.NOFOLLOW_LINKS)).isTrue();
+            default -> throw new AssertionError(kind);
+        }
+        assertThat(Files.readString(target)).isEqualTo("original");
+        Files.move(proto, saved);
+        initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(steps).endsWith("git commit Initialize ProtoLake: demo");
     }
 
     @ParameterizedTest
@@ -290,9 +370,16 @@ class LakeInitializerBufLockTest {
         updateFails = foreignFile = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith(UPDATE_FAILURE + "Removed: [")
-                .hasMessageContaining("Left " + lake.resolve("bundles/notes") + " (not recorded as created by this run)")
+                .satisfies(error -> {
+                    assertKept(error, lake.resolve("bundles/notes"));
+                    if (existing) {
+                        assertKept(error, lake);
+                    } else {
+                        assertThat(error).hasMessageContaining("Left " + lake + " (directory is not empty)");
+                    }
+                })
                 .hasMessageContaining("Left " + lake.resolve("bundles") + " (directory is not empty)")
-                .hasMessageContaining("Left " + lake + (existing ? " (not recorded as created" : " (directory is not empty)"));
+                .hasMessageEndingWith(RETRY);
         try (var paths = Files.walk(lake)) {
             assertThat(paths.map(lake::relativize).map(Path::toString).toList())
                     .containsExactlyInAnyOrder("", "bundles", "bundles/notes");
@@ -306,7 +393,8 @@ class LakeInitializerBufLockTest {
         Path readme = base.resolve("demo/README.md");
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith(UPDATE_FAILURE)
-                .hasMessageContaining("Left " + readme + " (identity changed or could not be verified)");
+                .hasMessageContaining("Left " + readme + " (identity changed or could not be verified)")
+                .hasMessageEndingWith(MOVE + List.of(readme));
         assertThat(Files.readString(readme)).isEqualTo("replacement");
         assertThat(base.resolve("demo/buf.lock")).doesNotExist();
     }
@@ -321,8 +409,8 @@ class LakeInitializerBufLockTest {
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith("Failed to initialize lake: render interrupted\nRemoved: [")
                 .hasMessageContaining(script.toString())
-                .hasMessageContaining("Left " + notes + " (not recorded as created by this run)")
-                .hasMessageContaining("Left " + seed + " (not recorded as created by this run)");
+                .satisfies(error -> assertKept(error, notes, seed))
+                .hasMessageEndingWith(RETRY);
         assertThat(script).doesNotExist();
         assertThat(lake.resolve("buf.gen.yaml")).doesNotExist();
         assertThat(lake.resolve("lake.yaml")).doesNotExist();
@@ -339,11 +427,16 @@ class LakeInitializerBufLockTest {
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith("Failed to initialize lake: git commit failed\nRemoved: [")
                 .hasMessageContaining("Left " + lake.resolve(".git") + " (directory is not empty)")
-                .hasMessageContaining("Left " + lake.resolve(".git/config") + " (not recorded as created by this run)")
-                .hasMessageContaining("Left " + lake.resolve(".git/notes") + " (not recorded as created by this run)");
+                .satisfies(error -> assertKept(error, lake.resolve(".git/config"), lake.resolve(".git/notes")))
+                .hasMessageEndingWith(MOVE + List.of(lake.resolve(".git")));
         assertThat(Files.readString(lake.resolve(".git/config"))).isEqualTo("git metadata");
         assertThat(Files.readString(lake.resolve(".git/notes"))).isEqualTo("unattributed");
         assertThat(lake.resolve("buf.lock")).doesNotExist();
+        Files.move(lake.resolve(".git"), base.resolve("saved-git"));
+        gitFailure = null;
+        gitLeavesMetadata = false;
+        initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+        assertThat(steps).endsWith("git commit Initialize ProtoLake: demo");
     }
 
     @Test
@@ -360,7 +453,8 @@ class LakeInitializerBufLockTest {
                 assertThat(lake).doesNotExist();
             } else {
                 failure.hasMessageContaining("Left " + tools.resolve("BUILD.bazel") + " (could not delete:")
-                        .hasMessageContaining("Left " + tools + " (directory is not empty)");
+                        .hasMessageContaining("Left " + tools + " (directory is not empty)")
+                        .hasMessageEndingWith(MOVE + List.of(tools.resolve("BUILD.bazel")));
                 assertThat(Files.readString(tools.resolve("BUILD.bazel"))).isEqualTo("rules");
                 assertThat(lake.resolve("lake.yaml")).doesNotExist();
             }
@@ -373,20 +467,20 @@ class LakeInitializerBufLockTest {
     }
 
     @Test
-    void movingTheRemainingLakeAsideAllowsCreationToBeRetried() throws IOException {
+    void movingOnlyTheRemainingMarkerAsideAllowsCreationToBeRetried() throws IOException {
         Path lake = base.resolve("demo");
         updateFails = cleanupFails = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith(UPDATE_FAILURE)
                 .hasMessageContaining("Left " + lake.resolve("lake.yaml") + " (could not delete: java.io.IOException: cleanup failed)")
-                .hasMessageContaining("move it aside or choose a new lake path");
+                .hasMessageEndingWith(MOVE + List.of(lake.resolve("lake.yaml")));
         assertThat(lake.resolve("lake.yaml")).isRegularFile();
         assertThat(lake.resolve("README.md")).doesNotExist();
         assertNoProto(lake);
-        Path saved = Files.move(lake, base.resolve("saved"));
+        Path saved = Files.move(lake.resolve("lake.yaml"), base.resolve("saved-marker"));
         updateFails = cleanupFails = false;
         initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
-        assertThat(saved.resolve("lake.yaml")).isRegularFile();
+        assertThat(saved).isRegularFile();
         assertThat(Files.readString(lake.resolve("buf.lock"))).isEqualTo(FIRST_LOCK);
     }
 
@@ -408,9 +502,9 @@ class LakeInitializerBufLockTest {
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith(UPDATE_FAILURE + "Cleanup failed: Could not remove temporary proto ")
                 .hasMessageContaining("temporary entry changed or disappeared")
-                .hasMessageContaining("/child (not recorded as created by this run)")
+                .satisfies(error -> assertKept(error, base.resolve("demo").resolve(TEMP_NAME).resolve("child")))
                 .hasMessageContaining("Left " + base.resolve("demo/lake.yaml") + " (could not delete: java.io.IOException: cleanup failed)")
-                .hasMessageContaining("move it aside or choose a new lake path");
+                .hasMessageEndingWith(MOVE + List.of(base.resolve("demo/lake.yaml"), base.resolve("demo").resolve(TEMP_NAME)));
     }
 
     @Test
@@ -420,7 +514,7 @@ class LakeInitializerBufLockTest {
         assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
                 .hasMessageStartingWith("Failed to initialize lake: git commit failed\nRemoved: [")
                 .hasMessageContaining("Left " + base.resolve("demo/lake.yaml"))
-                .hasMessageContaining("move it aside or choose a new lake path");
+                .hasMessageEndingWith(MOVE + List.of(base.resolve("demo/lake.yaml")));
     }
 
     @ParameterizedTest
@@ -478,6 +572,18 @@ class LakeInitializerBufLockTest {
             assertThat(files.filter(p -> !p.equals(lake)).map(lake::relativize).map(Path::toString)
                     .collect(Collectors.toSet())).isEqualTo(expected);
         }
+    }
+
+    private static void assertKept(Throwable error, Path... entries) {
+        String prefix = "Kept entries not recorded as created by this run: [";
+        assertThat(error.getMessage().lines().filter(line -> line.startsWith(prefix)).toList())
+                .singleElement().satisfies(line -> {
+                    var paths = List.of(line.substring(prefix.length(), line.length() - 1).split(", "));
+                    for (Path entry : entries) {
+                        assertThat(paths).contains(entry.toString());
+                        assertThat(error).hasMessageNotContaining("\nLeft " + entry + " (");
+                    }
+                });
     }
 
     private static void assertNoProto(Path lake) throws IOException {
@@ -579,6 +685,14 @@ class LakeInitializerBufLockTest {
         initializer.bufLock = BufLocks.with(new BufCommand() {
             @Override
             public void depUpdate(Path lake) throws IOException {
+                if (snapshot != null) {
+                    // Capture the disk state while buf has the inputs and before the initializer's finally.
+                    try (var paths = Files.walk(lake)) {
+                        for (Path path : paths.toList()) {
+                            Files.copy(path, snapshot.resolve(lake.relativize(path)));
+                        }
+                    }
+                }
                 updateConfig = Files.readString(lake.resolve("buf.yaml"));
                 BufLocks.requireProto(lake.resolve(module));
                 try (var protos = Files.newDirectoryStream(lake.resolve(module), "protolake_init_*.proto")) {

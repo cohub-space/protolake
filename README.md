@@ -68,15 +68,17 @@ Add `--pull always` for CI to ensure the latest image; `--js-target
 Run `init` with an empty lake folder, or bring your proto sources and
 `buf.yaml`. Init keeps that configuration and writes the first lock. Before
 writing, it refuses the folder if an entry it would write already exists,
-including `.git`, and lists the conflicts.
+including `.git` and `protolake_init_input.proto` in each module root where
+init places a temporary proto. It lists these conflicts even if the file is yours.
 Move the named entries aside and create again, or copy your sources and
 `buf.yaml`, if present, into an empty lake folder and create there.
 
-An interrupted init can leave some of those entries. So can an API
-`DeleteLake` that kept the files. Once the lake has been deleted, move the
-named entries aside on disk before calling `CreateLake` again. To remove
-the whole folder through the API, set `delete_filesystem=true` while the
-lake is still registered.
+An interrupted init can leave the temporary proto and other listed entries.
+After a failed init, correct the reported cause. If the account names entries
+to move aside, move those before retrying in place. An API `DeleteLake` that
+kept the files can also leave conflicts. After deletion, move the named entries
+aside on disk before calling `CreateLake` again. To remove the whole folder
+through the API, set `delete_filesystem=true` while the lake is still registered.
 
 **The locks.** Run `./protolakew pin` from the lake root to refresh
 `buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
