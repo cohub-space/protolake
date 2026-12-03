@@ -243,9 +243,11 @@ class ValidationRunnerRealBufLockTest {
         git.addAll(lake);
         git.commit(lake, "Carry the correction and document the lake");
         byte[] before = Files.readAllBytes(lock);
+        // Rebasing before the fetch still uses the old origin/main.
+        runGit("rebase", "origin/main");
         assertBaselineFailure(baseline, "The change that corrects the lock still fails this check against the old"
-                + " merge base until it lands on origin/main. Once origin/main contains the corrected lock,"
-                + " run git rebase origin/main.", before);
+                + " merge base until it lands on main at origin."
+                + " Run git fetch origin, then git rebase origin/main.", before);
 
         runGit("update-ref", "refs/remotes/origin/main", corrected);
         assertThat(git.mergeBase(lake, "origin/main")).contains(baseline);

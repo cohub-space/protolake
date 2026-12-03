@@ -40,6 +40,12 @@ class ValidationRunnerBreakingBaselineTest {
     }
 
     @Test
+    void keepsTheMergeBaseRouteWhenItEqualsThePreviousCommit() {
+        assertThat(runnerWith(Optional.of("0123abcd"), Optional.of("0123abcd")).breakingBaseline(Path.of("/lake")))
+            .contains(new ValidationRunner.BreakingBaseline("0123abcd", true));
+    }
+
+    @Test
     void fallsBackToThePreviousCommitWithoutMain() {
         assertThat(runnerWith(Optional.empty(), Optional.of("ffff0000")).breakingBaseline(Path.of("/lake")))
             .contains(new ValidationRunner.BreakingBaseline("ffff0000", false));

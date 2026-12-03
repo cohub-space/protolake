@@ -250,8 +250,8 @@ public class ValidationRunner {
                 message += "\nThe lock failure is in baseline commit " + baseline.sha() + ". ";
                 message += baseline.mergeBase()
                         ? "The change that corrects the lock still fails this check against the old merge base"
-                                + " until it lands on origin/main. Once origin/main contains the corrected lock,"
-                                + " run git rebase origin/main."
+                                + " until it lands on main at origin."
+                                + " Run git fetch origin, then git rebase origin/main."
                         : "For HEAD~1, make a new commit after the corrected lock is committed.";
             }
         }
