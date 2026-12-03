@@ -98,8 +98,7 @@ there. When the baseline is `HEAD~1`, make a new commit after committing
 the corrected lock so the corrected commit becomes the baseline. When the
 baseline is the merge base with `origin/main`, the change that corrects the
 lock still fails this check against the old merge base until it lands on
-`origin/main`. Once `origin/main` contains the corrected lock, run
-`git rebase origin/main`.
+`main` at `origin`. Run `git fetch origin`, then `git rebase origin/main`.
 
 If `maven_install.json` resolves to a regular file without leaving the lake or
 following an absolute link, `MODULE.bazel` names it as rules_jvm_external's lock,

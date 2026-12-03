@@ -75,6 +75,10 @@ class ValidationRunnerBufLockTest {
             + " and any other lock changes it lists.";
     private static final String MISSING = "Failure: \"" + GOOGLEAPIS + "\" declared in buf.yaml deps but not present"
             + " in buf.lock; run \"buf dep update\" to update the lock file";
+    private static final String MERGE_BASE_FAILURE = "buf breaking failed with exit code 1: " + MISSING
+            + "\nThe lock failure is in baseline commit abc123. The change that corrects the lock still fails"
+            + " this check against the old merge base until it lands on main at origin."
+            + " Run git fetch origin, then git rebase origin/main.";
 
     @BeforeEach
     void setUp() throws IOException {
@@ -173,11 +177,19 @@ class ValidationRunnerBufLockTest {
         Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
         breakingResult = new BufResult(1, List.of(), List.of(MISSING)); // buf 1.72.0, 1050
 
-        assertCommandError(validate(), "buf breaking failed with exit code 1: " + MISSING
-                + "\nThe lock failure is in baseline commit abc123. The change that corrects the lock still fails"
-                + " this check against the old merge base until it lands on origin/main."
-                + " Once origin/main contains the corrected lock, run git rebase origin/main.");
+        assertCommandError(validate(), MERGE_BASE_FAILURE);
         assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
+    @Test
+    void aBaselineLockFailureNamesTheMergeBaseWhenComparingCopies() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\nlint:\n  except: [IMPORT_USED]\n");
+        Files.writeString(lake.resolve("demo/v1/demo.proto"),
+                "syntax = \"proto3\";\npackage demo.v1;\nimport \"cohub/api/v1/exposure.proto\";\n");
+        breakingResult = new BufResult(1, List.of(), List.of(MISSING)); // buf 1.72.0, 1049 (directory baseline)
+
+        assertThat(errors(validate())).extracting(ValidationError::getMessage).containsExactly(MERGE_BASE_FAILURE);
+        assertThat(calls).containsExactly("build copy", "lint copy", "breaking copy");
     }
 
     @Test
