@@ -63,7 +63,8 @@ state, one `protolake publish` of a fixture lake per pair. It checks that a buil
 forwards a token ends every Bazel invocation that can build with
 `--remote_upload_local_results=false` and attempts no upload, and that the uploading
 controls do upload. Its shim is also first on ProtoLake's PATH as `bazel`, so a Bazel
-that something ProtoLake runs starts by name is checked too. It writes `record.json` and the captures to `--out`. It needs Docker
+that something ProtoLake runs starts by name is checked too. The output includes `record.json` with per-invocation cache evidence and per-file echo counts.
+The driver's `--help` describes the captures and the limits of its marker search. It needs Docker
 with network access (Bazel modules, toolchains, npm; protolake-gazelle from GitHub unless
 `--gazelle-source <checkout>`), `openssl` and Python 3.8+. A full run is about 36 passes.
 `--selections` and `--states` run part of it, and such a run exits 3.
