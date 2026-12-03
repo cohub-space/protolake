@@ -235,7 +235,7 @@ class LakeInitializerBufLockTest {
         updateFails = true;
         assertThatThrownBy(() -> initializer().initializeLake("demo", "Demo", "", LakeConfig.getDefaultInstance(), ""))
                 .isInstanceOf(IOException.class).hasMessageStartingWith(UPDATE_FAILURE + "Removed: [")
-                .hasMessageContaining(temporaryProto.toString())
+                .hasMessageContaining(temporaryProto.normalize().toString())
                 .hasMessageContaining(base.resolve("demo/lake.yaml").toString())
                 .hasMessageNotContaining("\nLeft ").hasMessageEndingWith(RETRY);
         assertThat(steps).noneMatch(step -> step.startsWith("git add") || step.startsWith("git commit"));

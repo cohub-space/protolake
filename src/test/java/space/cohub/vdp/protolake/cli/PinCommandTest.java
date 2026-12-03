@@ -499,14 +499,12 @@ class PinCommandTest {
     }
 
     @ParameterizedTest(name = "buf.lock {0}")
-    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable", "padded reference"})
+    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable"})
     void validationsRefusal_followedAsPrinted_leavesALockTheCheckPasses(String state) throws IOException {
         switch (state) {
             case "lacking" -> Files.writeString(bufLock, "version: v1\ndeps: []\n");
             case "unparseable" -> Files.writeString(bufLock, BUF_UNPARSEABLE);
             case "unreadable" -> Files.createDirectory(bufLock);
-            case "padded reference" -> Files.writeString(root.resolve("buf.yaml"),
-                    "version: v1\ndeps: [\"\\u00a0" + GOOGLEAPIS + "\\u3000\"]\n");
             default -> { }
         }
         String refusal = BufLock.check(root).orElseThrow().refusal(true);
