@@ -166,7 +166,7 @@ public class WorkspaceInitializer {
             lock = null;
         }
         if (lock == null || !lock.isRegularFile()) {
-            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes because the build could not confirm that "
+            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes because protolake could not confirm that "
                     + "%s in the lake root is a regular file. Run ./protolakew pin and commit the lock changes it lists.",
                     lakeName, MAVEN_LOCK_FILE);
             return false;

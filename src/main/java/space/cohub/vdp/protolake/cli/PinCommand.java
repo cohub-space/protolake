@@ -269,12 +269,12 @@ public class PinCommand implements Runnable {
             attributes = Files.readAttributes(path, BasicFileAttributes.class);
         } catch (NoSuchFileException e) {
             if (!bufLock && Files.isSymbolicLink(path)) {
-                throw mavenLockRefusal("a dangling symbolic link");
+                throw lockRefusal("a dangling symbolic link");
             }
             return null;
         } catch (IOException e) {
-            if (!bufLock && Files.isSymbolicLink(path)) {
-                throw mavenLockRefusal("a symbolic link whose target could not be resolved (" + e + ")");
+            if (Files.isSymbolicLink(path)) {
+                throw lockRefusal("a symbolic link whose target could not be resolved (" + e + ")");
             }
             throw e;
         }
@@ -287,7 +287,7 @@ public class PinCommand implements Runnable {
                     : "Expected a regular file or a link to one (move it aside, then run ./protolakew pin again)");
         }
         String kind = attributes.isDirectory() ? "a directory" : specialFileKind(path);
-        throw mavenLockRefusal(Files.isSymbolicLink(path) ? "a link to " + kind : kind);
+        throw lockRefusal(Files.isSymbolicLink(path) ? "a link to " + kind : kind);
     }
 
     private static String specialFileKind(Path path) throws IOException {
@@ -303,7 +303,7 @@ public class PinCommand implements Runnable {
         };
     }
 
-    private static IOException mavenLockRefusal(String kind) {
+    private static IOException lockRefusal(String kind) {
         return new IOException("Is " + kind + " (move it aside, then run ./protolakew pin again)");
     }
 

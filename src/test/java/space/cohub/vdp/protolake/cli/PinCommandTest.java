@@ -66,6 +66,8 @@ class PinCommandTest {
     private static final String GOOGLEAPIS = "buf.build/googleapis/googleapis";
     private static final String BUF_PINNED = "version: v1\ndeps:\n  - remote: buf.build\n    owner: googleapis\n"
             + "    repository: googleapis\n    commit: c17df5b2beca46928cc87d5656bd5343\n";
+    private static final String PORT_LOCK = "version: v1\ndeps:\n  - remote: bsr.corp.example:8443\n    owner: acme\n"
+            + "    repository: common\n    commit: c17df5b2beca46928cc87d5656bd5343\n";
     private static final String BUF_STALE = BUF_PINNED.replace("c17df5b2", "0000aaaa");
     private static final String BUF_UNPARSEABLE = "version: v1\ndeps: [\n";
     private static final String RETRY = "[protolake] MODULE.bazel is rendered again by the next build."
@@ -86,7 +88,7 @@ class PinCommandTest {
 
     private PinWrite write = PinWrite.COMPLETE;
     /** What the stand-in for buf dep update does in the directory it runs in. */
-    private enum BufWrite { PINNED, WRITE_THROUGH_LINK, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
+    private enum BufWrite { PINNED, PORT, WRITE_THROUGH_LINK, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
 
     private BufWrite bufWrite = BufWrite.PINNED;
     private boolean firstRenderFails;
@@ -135,6 +137,22 @@ class PinCommandTest {
                 "[protolake] Commit maven_install.json and buf.lock. Builds then check each download from the lake's"
                         + " @maven repository against its recorded SHA-256, and validate the protos against the"
                         + " module commits buf.lock pins.\n");
+    }
+
+    @Test
+    void pinLeavesARegistryOnAPortToBufAndReportsItOnce() throws IOException {
+        String port = "bsr.corp.example:8443/acme/common";
+        Files.writeString(root.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + port + "\n");
+        bufWrite = BufWrite.PORT;
+
+        assertThat(pin()).as(output()).isZero();
+        assertThat(steps).containsExactly("render, lock empty", "buf dep update in " + root + ", buf.lock absent",
+                "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock empty", "render, lock " + PINNED);
+        assertThat(out.toString(StandardCharsets.UTF_8).lines().filter(line -> line.contains(port)).toList())
+                .containsExactly("protolake did not check buf.yaml dependency " + port + " against buf.lock.");
+        assertThat(bufLock).hasContent(PORT_LOCK);
+        assertThat(lock).hasContent(PINNED);
+        assertThat(output()).contains("Commit maven_install.json and buf.lock.").doesNotContain("buf.lock does not pin");
     }
 
     @Test
@@ -662,6 +680,48 @@ class PinCommandTest {
         assertThat(Files.notExists(root.resolve(target), LinkOption.NOFOLLOW_LINKS)).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"self-link", "two-link loop", "unsearchable parent"})
+    void movingAnUnresolvableBufLockLinkAsideLetsPinSucceed(String kind) throws IOException {
+        Path target = switch (kind) {
+            case "self-link" -> bufLock.getFileName();
+            case "two-link loop" -> Files.createSymbolicLink(root.resolve("other"), bufLock.getFileName()).getFileName();
+            case "unsearchable parent" -> Files.createFile(Files.createDirectory(tmp.resolve("closed")).resolve("lock"));
+            default -> throw new AssertionError(kind);
+        };
+        Files.createSymbolicLink(bufLock, target);
+        try {
+            if (kind.equals("unsearchable parent")) {
+                var noSearch = PosixFilePermissions.fromString("rw-------");
+                Files.setPosixFilePermissions(target.getParent(), noSearch);
+                assertThat(Files.getPosixFilePermissions(target.getParent())).isEqualTo(noSearch);
+                if (Files.isExecutable(target.getParent())) {
+                    String reason = "This account can search a directory with all search bits cleared.";
+                    originalErr.println(reason);
+                    org.junit.jupiter.api.Assumptions.abort(reason);
+                }
+            }
+            IOException cause = assertThrows(IOException.class, () -> Files.readAttributes(bufLock, BasicFileAttributes.class));
+            assertThat(pin()).as(output()).isEqualTo(1);
+            assertThat(steps).isEmpty();
+            assertThat(err.toString(StandardCharsets.UTF_8)).contains("Pin failed at " + bufLock
+                    + ": java.io.IOException: Is a symbolic link whose target could not be resolved (" + cause
+                    + ") (move it aside, then run ./protolakew pin again)\n", "Nothing was changed.");
+            assertThat(Files.readSymbolicLink(bufLock)).isEqualTo(target);
+            assertThat(lock).doesNotExist();
+
+            Files.move(bufLock, tmp.resolve("saved-link"));
+            assertThat(pin()).as(output()).isZero();
+            assertThat(steps).contains("buf dep update in " + root + ", buf.lock absent");
+            assertThat(bufLock).hasContent(BUF_PINNED);
+            assertThat(lock).hasContent(PINNED);
+        } finally {
+            if (kind.equals("unsearchable parent")) {
+                Files.setPosixFilePermissions(target.getParent(), PosixFilePermissions.fromString("rwx------"));
+            }
+        }
+    }
+
     @Test
     void unresolvableMavenLockLinkReportsTheFilesystemError() throws IOException {
         Files.createSymbolicLink(lock, lock.getFileName());
@@ -987,6 +1047,7 @@ class PinCommandTest {
                 switch (bufWrite) {
                     case WRITE_THROUGH_LINK -> Files.writeString(written, BUF_PINNED);
                     case PINNED -> replaceBufLock(written, BUF_PINNED);
+                    case PORT -> replaceBufLock(written, PORT_LOCK);
                     case EMPTY_LOCK -> replaceBufLock(written, "# Generated by buf. DO NOT EDIT.\nversion: v1\n");
                     case NOTHING -> { }
                     case LACKING -> replaceBufLock(written, "version: v1\ndeps: []\n");

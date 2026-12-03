@@ -80,11 +80,14 @@ lake is still registered.
 
 **The locks.** Run `./protolakew pin` from the lake root to refresh
 `buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
-each `buf.yaml` dep resolves to; `init` writes the first one. Validation
-(on `build`, `publish` and `validate`) builds against it as written and
-never updates it: when `buf.yaml` declares deps, a `buf.lock` that is
-missing, unreadable, unparseable or lacks one of them fails validation
-before buf runs, naming `./protolakew pin`.
+each `buf.yaml` dep resolves to. `init` writes the first lock. Validation
+(on `build`, `publish` and `validate`) uses it as written. For plain names
+such as `buf.build/googleapis/googleapis`, optionally followed by `:ref`,
+a missing, unreadable or unparseable lock, or one missing the module,
+stops validation before buf runs and names `./protolakew pin`. Validation
+names other references and leaves them to buf. An unused dependency in
+one of these forms can pass without a pin. If buf cannot resolve an import
+from it, validation fails.
 If `maven_install.json` resolves to a regular file without leaving the lake or
 following an absolute link, `MODULE.bazel` names it as rules_jvm_external's lock,
 and builds check each download from the lake's `@maven` repository against
