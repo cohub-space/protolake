@@ -12,7 +12,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import picocli.CommandLine;
 import protolake.v1.Lake;
 import space.cohub.vdp.protolake.initializer.WorkspaceInitializer;
-import space.cohub.vdp.protolake.pipeline.BufLock;
+import protolake.v1.BuildOperationMetadata;
+import space.cohub.vdp.protolake.model.ValidationError;
+import space.cohub.vdp.protolake.util.git.GitCommand;
 import space.cohub.vdp.protolake.pipeline.BufLocks;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.bazel.BazelCommand;
@@ -45,17 +47,17 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
  * {@code protolake pin} renders the workspace, rewrites {@code buf.lock} with
- * buf dep update and reads it back, runs {@code bazel run @maven//:pin} with
+ * buf dep update, runs {@code bazel run @maven//:pin} with
  * {@code REPIN=1} in the lake root and reads {@code maven_install.json} back,
  * then renders again; a failure at any step before that render exits 1 and
  * leaves both locks as they were. Plain JUnit: hand-written fakes stand in for
- * the injected beans and for buf, and the real BufLock reads the lock buf
- * leaves.
+ * the injected beans and external commands.
  */
 class PinCommandTest {
 
@@ -88,7 +90,7 @@ class PinCommandTest {
 
     private PinWrite write = PinWrite.COMPLETE;
     /** What the stand-in for buf dep update does in the directory it runs in. */
-    private enum BufWrite { PINNED, PORT, WRITE_THROUGH_LINK, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, LACKING, DIRECTORY_AND_FAIL }
+    private enum BufWrite { PINNED, PORT, WRITE_THROUGH_LINK, EMPTY_LOCK, NOTHING, PARTIAL_FAILURE, DIRECTORY_AND_FAIL }
 
     private BufWrite bufWrite = BufWrite.PINNED;
     private boolean firstRenderFails;
@@ -131,16 +133,16 @@ class PinCommandTest {
         assertThat(bufLock).hasContent(BUF_PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains(
                 "[protolake] The lake has no maven_install.json yet, so the pin starts from an empty one.",
-                "[protolake] Pinned the lake's buf deps in buf.lock, resolved from buf.build.\n",
+                "[protolake] Created buf.lock.\n",
+                "[protolake] Completed buf dep update.\n",
                 "[protolake] Pinned the lake's Maven artifacts in maven_install.json,"
                         + " resolved from Maven Central (https://repo1.maven.org/maven2).",
                 "[protolake] Commit maven_install.json and buf.lock. Builds then check each download from the lake's"
-                        + " @maven repository against its recorded SHA-256, and validate the protos against the"
-                        + " module commits buf.lock pins.\n");
+                        + " @maven repository against its recorded SHA-256.\n");
     }
 
     @Test
-    void pinLeavesARegistryOnAPortToBufAndReportsItOnce() throws IOException {
+    void pinLeavesARegistryOnAPortToBuf() throws IOException {
         String port = "bsr.corp.example:8443/acme/common";
         Files.writeString(root.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + port + "\n");
         bufWrite = BufWrite.PORT;
@@ -149,7 +151,7 @@ class PinCommandTest {
         assertThat(steps).containsExactly("render, lock empty", "buf dep update in " + root + ", buf.lock absent",
                 "bazel run @maven//:pin in " + root + " with {REPIN=1}, lock empty", "render, lock " + PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8).lines().filter(line -> line.contains(port)).toList())
-                .containsExactly("protolake did not check buf.yaml dependency " + port + " against buf.lock.");
+                .isEmpty();
         assertThat(bufLock).hasContent(PORT_LOCK);
         assertThat(lock).hasContent(PINNED);
         assertThat(output()).contains("Commit maven_install.json and buf.lock.").doesNotContain("buf.lock does not pin");
@@ -241,8 +243,9 @@ class PinCommandTest {
         Files.writeString(bufLock, BUF_PINNED);
 
         assertThat(pin()).as(output()).isZero();
-        assertThat(out.toString(StandardCharsets.UTF_8)).contains("Resolved the lake's buf deps from buf.build.",
-                "Commit maven_install.json.").doesNotContain("buf.lock");
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("[protolake] Completed buf dep update.\n",
+                "[protolake] Commit maven_install.json."
+                + " Builds then check each download from the lake's @maven repository against its recorded SHA-256.\n").doesNotContain("buf.lock");
     }
 
     @Test
@@ -279,7 +282,7 @@ class PinCommandTest {
         }
     }
 
-    enum FailingStep { FIRST_RENDER, BUF_UPDATE, BUF_READ_BACK, BAZEL, MAVEN_READ_BACK }
+    enum FailingStep { FIRST_RENDER, BUF_UPDATE, BAZEL, MAVEN_READ_BACK }
 
     static Stream<Arguments> failures() {
         List<Arguments> cases = new ArrayList<>();
@@ -301,7 +304,6 @@ class PinCommandTest {
         firstRenderFails = failing == FailingStep.FIRST_RENDER;
         bufWrite = switch (failing) {
             case BUF_UPDATE -> BufWrite.PARTIAL_FAILURE;
-            case BUF_READ_BACK -> BufWrite.LACKING;
             default -> BufWrite.PINNED;
         };
         write = switch (failing) {
@@ -316,8 +318,6 @@ class PinCommandTest {
             case FIRST_RENDER -> "[protolake] Pin failed at " + lock + ": java.io.IOException: render failed";
             case BUF_UPDATE -> "[protolake] Pin failed at " + bufLock
                     + ": java.io.IOException: buf dep update failed with exit code 1: Failure: no route to buf.build";
-            case BUF_READ_BACK -> "[protolake] Pin failed at " + bufLock + ": java.io.IOException: buf dep update"
-                    + " exited 0, but buf.lock does not pin " + GOOGLEAPIS + ", which buf.yaml declares";
             case BAZEL -> "[protolake] Pin failed at " + lock + ": java.io.IOException: Bazel command failed";
             case MAVEN_READ_BACK -> "[protolake] Could not verify the result of bazel run @maven//:pin at " + lock;
         };
@@ -344,7 +344,7 @@ class PinCommandTest {
         assertThat(ran).as("the steps up to the failure, in order, and no second render")
                 .isEqualTo(List.of("render,", "buf", "bazel").subList(0, switch (failing) {
                     case FIRST_RENDER -> 1;
-                    case BUF_UPDATE, BUF_READ_BACK -> 2;
+                    case BUF_UPDATE -> 2;
                     case BAZEL, MAVEN_READ_BACK -> 3;
                 }));
     }
@@ -498,26 +498,39 @@ class PinCommandTest {
         assertThat(bufLock).hasContent(BUF_PINNED);
     }
 
-    @ParameterizedTest(name = "buf.lock {0}")
-    @ValueSource(strings = {"missing", "lacking", "unparseable", "unreadable"})
-    void validationsRefusal_followedAsPrinted_leavesALockTheCheckPasses(String state) throws IOException {
-        switch (state) {
-            case "lacking" -> Files.writeString(bufLock, "version: v1\ndeps: []\n");
-            case "unparseable" -> Files.writeString(bufLock, BUF_UNPARSEABLE);
-            case "unreadable" -> Files.createDirectory(bufLock);
-            default -> { }
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "lacking", "unparseable"})
+    void validationsPinAdviceRepairsTheLock(String state) throws IOException {
+        BufCommand buf = mock(BufCommand.class);
+        BufCommand.BufResult ok = new BufCommand.BufResult(0, List.of(), List.of());
+        when(buf.lint(any(), any())).thenReturn(ok);
+        when(buf.format(any(), org.mockito.ArgumentMatchers.eq(true))).thenReturn(ok);
+        GitCommand git = mock(GitCommand.class);
+        when(git.getCurrentCommit(root)).thenThrow(new IOException("no history"));
+        var runner = BufLocks.runner(tmp, buf, git);
+        Lake lake = Lake.newBuilder().setName("lakes/demo").build();
+        if (!state.equals("missing")) {
+            Files.writeString(bufLock, state.equals("lacking") ? "version: v1\n" : BUF_UNPARSEABLE);
+            // buf 1.72.0 build, 0016 and 0046.
+            String line = state.equals("lacking")
+                    ? "Failure: \"buf.build/googleapis/googleapis\" declared in buf.yaml deps but not present in buf.lock;"
+                            + " run \"buf dep update\" to update the lock file"
+                    : "Failure: decode buf.lock: yaml: line 2: did not find expected node content";
+            when(buf.build(root)).thenReturn(new BufCommand.BufResult(1, List.of(), List.of(line)));
         }
-        String refusal = BufLock.check(root).orElseThrow().refusal(true);
-        assertThat(refusal).contains("run ./protolakew pin in the lake and commit the lock changes it lists");
-        if (state.equals("unreadable")) {
-            assertThat(refusal).contains("make it a readable file or remove it");
-            Files.delete(bufLock);
-        }
+        var refused = runner.validateLake(lake, false, BuildOperationMetadata.getDefaultInstance());
+        assertThat(refused.isSuccess()).isFalse();
+        assertThat(refused.getErrors().getErrors()).singleElement().satisfies(error -> {
+            assertThat(error.getSeverity()).isEqualTo(ValidationError.Severity.ERROR);
+            assertThat(error.getMessage()).endsWith(
+                    "Run ./protolakew pin in the lake and commit buf.lock and any other lock changes it lists.");
+        });
 
         assertThat(pin()).as(output()).isZero();
-
-        assertThat(BufLock.check(root)).as("the check validation runs").isEmpty();
+        assertThat(Files.readString(bufLock)).isEqualTo(BUF_PINNED);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains("[protolake] Commit maven_install.json and buf.lock.");
+        when(buf.build(root)).thenReturn(ok);
+        assertThat(runner.validateLake(lake, false, BuildOperationMetadata.getDefaultInstance()).isSuccess()).isTrue();
     }
 
     @Test
@@ -1048,7 +1061,6 @@ class PinCommandTest {
                     case PORT -> replaceBufLock(written, PORT_LOCK);
                     case EMPTY_LOCK -> replaceBufLock(written, "# Generated by buf. DO NOT EDIT.\nversion: v1\n");
                     case NOTHING -> { }
-                    case LACKING -> replaceBufLock(written, "version: v1\ndeps: []\n");
                     case PARTIAL_FAILURE -> {
                         replaceBufLock(written, "version: v1\n");
                         throw new IOException("buf dep update failed with exit code 1: Failure: no route to buf.build");

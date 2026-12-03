@@ -2,15 +2,26 @@ package space.cohub.vdp.protolake.pipeline;
 
 import space.cohub.vdp.protolake.initializer.CohubApiModule;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
+import space.cohub.vdp.protolake.util.git.GitCommand;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** A BufLock wired by hand, for tests outside this package that run its real check. */
+/** Wires lock updates and validation for command tests without starting Quarkus. */
 public final class BufLocks {
 
     private BufLocks() {}
+
+    /** Runs validation against lakes under base, with provided protos under its module directory. */
+    public static ValidationRunner runner(Path base, BufCommand buf, GitCommand git) {
+        ValidationRunner runner = new ValidationRunner();
+        runner.basePath = base.toString();
+        runner.bufCommand = buf;
+        runner.gitCommand = git;
+        runner.cohubApiModule = new CohubApiModule(base.resolve("module").toString());
+        return runner;
+    }
 
     /** The empty-module result observed with buf 1.56 and the default deps. */
     public static void requireProto(Path lake) throws IOException {
