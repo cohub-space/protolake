@@ -9,10 +9,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -99,6 +101,42 @@ class BufCommandDepUpdateTest {
                 .isEqualTo(new BufCommand.BufResult(100, List.of(diagnostic), List.of()));
         assertThat(Files.readAllLines(record)).containsExactly(lake.toRealPath().toString(),
                 "lint --exclude-path provided.proto");
+    }
+
+    @Test
+    void drainsStderrWhileStdoutIsStillOpen() throws IOException {
+        BufCommand buf = fakeBuf(100, """
+                i=0
+                while [ "$i" -lt 40000 ]; do
+                    echo "stderr line $i ............................................" >&2
+                    i=$((i + 1))
+                done
+                i=0
+                while [ "$i" -lt 40000 ]; do
+                    echo "stdout line $i ............................................"
+                    i=$((i + 1))
+                done
+                """);
+
+        BufCommand.BufResult result = assertTimeoutPreemptively(Duration.ofSeconds(45), () -> buf.build(lake));
+        assertThat(result.exitCode()).isEqualTo(100);
+        assertThat(result.stderr()).hasSize(40000);
+        assertThat(result.stdout()).hasSize(40000);
+        for (int i = 0; i < 40000; i++) {
+            assertThat(result.stderr().get(i)).isEqualTo("stderr line " + i + " ............................................");
+            assertThat(result.stdout().get(i)).isEqualTo("stdout line " + i + " ............................................");
+        }
+    }
+
+    @Test
+    void terminatesACommandThatExceedsItsTimeout() throws IOException {
+        BufCommand buf = fakeBuf(0, "exec sleep 12");
+        buf.timeoutSeconds = 1;
+
+        assertTimeoutPreemptively(Duration.ofSeconds(8), () ->
+                assertThatThrownBy(() -> buf.format(lake, true)).isInstanceOf(IOException.class)
+                        .hasMessage("Buf command timed out after 1 seconds"));
+        assertThat(Files.readAllLines(record)).containsExactly(lake.toRealPath().toString(), "format --diff");
     }
 
     private BufCommand fakeBuf(int code) throws IOException {

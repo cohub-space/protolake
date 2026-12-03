@@ -834,15 +834,16 @@ if [ "$BUILD_SUCCEEDED" = true ]; then
     fi
     cp fixtures/test-protos/api_demo/v1/things.proto "$LAKE_THINGS"
     lake_git commit -q -m "test: import the cohub options again" -- api_demo/v1/things.proto
-    # A buf.yaml dep the lock does not pin: validation refuses before buf runs,
-    # naming the command that pins it, and leaves buf.lock alone.
+    # Exercise the image with the registry unreachable. A missing pin must fail at buf build.
     BUF_YAML="$LAKE_DIR/buf.yaml"
     cp "$BUF_YAML" "$BUF_YAML.orig"
     awk '{ print } $0 == "  - buf.build/bufbuild/protovalidate" { print "  - buf.build/acme/unlocked:v1" }' \
         "$BUF_YAML.orig" > "$BUF_YAML"
     check_file_contains "$BUF_YAML" "^  - buf.build/acme/unlocked:v1$" "buf.yaml declares a dep buf.lock does not pin"
     UNLOCKED_LOG="${ABS_OUTPUT_DIR}/validate-unlocked-dep.log"
-    (cd "$LAKE_DIR" && ./protolakew --local-root "$LOCAL_ROOT" validate) > "$UNLOCKED_LOG" 2>&1
+    docker run --rm --network none --pull never \
+        -v "${ABS_OUTPUT_DIR}/${LAKE_NAME}:/proto-lake/${LAKE_NAME}" \
+        -e PROTO_LAKE_BASE_PATH=/proto-lake "$DOCKER_IMAGE" validate > "$UNLOCKED_LOG" 2>&1
     UNLOCKED_EXIT=$?
     mv "$BUF_YAML.orig" "$BUF_YAML"
     if [ $UNLOCKED_EXIT -ne 0 ]; then
@@ -850,15 +851,14 @@ if [ "$BUILD_SUCCEEDED" = true ]; then
     else
         fail "validation passed with a buf.yaml dep buf.lock does not pin; see $UNLOCKED_LOG"
     fi
-    check_file_contains "$UNLOCKED_LOG" "buf.lock does not pin buf.build/acme/unlocked, which buf.yaml declares" \
-        "the refusal names the dep buf.lock lacks"
-    check_file_contains "$UNLOCKED_LOG" "run ./protolakew pin in the lake" "the refusal names ./protolakew pin"
-    check_file_contains "$VAL_LOG" "Running buf build in:" "a validation that passes the lock check runs buf"
-    if ! grep -q "Running buf build in:" "$UNLOCKED_LOG"; then
-        pass "the refusal comes before any buf command"
+    check_file_contains "$VAL_LOG" "Running buf build in:" "a passing validation runs buf build"
+    missing='Failure: "buf.build/acme/unlocked" declared in buf.yaml deps but not present in buf.lock; run "buf dep update" to update the lock file'
+    if [ "$(grep -Fc "buf build failed with exit code 1: $missing" "$UNLOCKED_LOG")" = 1 ]; then
+        pass "buf build reports the missing pin once with the registry unreachable"
     else
-        fail "buf ran although buf.lock lacks a dep; see $UNLOCKED_LOG"
+        fail "expected buf's missing-dependency diagnostic; see $UNLOCKED_LOG"
     fi
+    check_file_contains "$UNLOCKED_LOG" "Run ./protolakew pin in the lake" "the refusal names ./protolakew pin"
     if [ -n "$LOCK_BEFORE" ] && [ "$(lake_git hash-object buf.lock 2>/dev/null)" = "$LOCK_BEFORE" ]; then
         pass "every validation left buf.lock as it was"
     else

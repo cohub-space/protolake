@@ -24,10 +24,8 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * Writes or refreshes the lake's two locks, in this order: renders the
@@ -40,7 +38,7 @@ import java.util.Set;
  * restoring each lock. A failed second render keeps the pin's changes.
  *
  * <p>A lake's maintainer runs it once to adopt the locks, and again whenever a
- * build fails on a stale or incomplete one.
+ * build reports that a lock in the working tree needs refreshing.
  */
 @Dependent
 @CommandLine.Command(name = "pin",
@@ -100,7 +98,6 @@ public class PinCommand implements Runnable {
         boolean keptBufLock = bufBefore.link() != null
                 || (bufBefore.bytes() != null && BufLock.isLock(bufBefore.bytes()));
         BufLockState bufAfter;
-        Set<String> bufDeps;
         String step = "Pin failed";
         Path at = lock;
         String advice = null;
@@ -126,7 +123,7 @@ public class PinCommand implements Runnable {
             }
             advice = keptBufLock ? "If buf rejected the contents of " + bufLockFile
                     + ", delete that file and run ./protolakew pin to regenerate it." : null;
-            bufDeps = bufLock.update(root);
+            bufLock.update(root);
             bufAfter = BufLockState.read(bufLockFile);
             at = lock;
             advice = keptLock ? "If rules_jvm_external rejected the contents of " + lock
@@ -163,17 +160,11 @@ public class PinCommand implements Runnable {
             System.err.println("[protolake] The next build renders MODULE.bazel with the lock; commit " + toCommit + ".");
             throw new CommandLine.ExecutionException(new CommandLine(this), "Pin failed");
         }
-        if (!bufDeps.isEmpty()) {
-            String resolved = change == null ? "Resolved the lake's buf deps from "
-                    : "Pinned the lake's buf deps in " + BufLock.LOCK_FILE + ", resolved from ";
-            System.out.println("[protolake] " + resolved + String.join(", ", registries(bufDeps)) + ".");
-        }
+        System.out.println("[protolake] Completed buf dep update.");
         System.out.println("[protolake] Pinned the lake's Maven artifacts in " + LOCK
                 + ", resolved from Maven Central (https://repo1.maven.org/maven2).");
         System.out.println("[protolake] Commit " + toCommit + ". Builds then check each download from the lake's"
-                + " @maven repository against its recorded SHA-256"
-                + (change == null || bufDeps.isEmpty() ? "."
-                        : ", and validate the protos against the module commits buf.lock pins."));
+                + " @maven repository against its recorded SHA-256.");
     }
 
     private record BufLockState(byte[] bytes, Path link, Integer mode, Object sharedFileKey) {
@@ -309,16 +300,6 @@ public class PinCommand implements Runnable {
 
     private static byte[] readMavenLockIfPresent(Path path) throws IOException {
         return regularLockAttributes(path, false) == null ? null : Files.readAllBytes(path);
-    }
-
-    /** The registries buf.yaml's deps name: each module name's first part, {@code <remote>}. */
-    private static Set<String> registries(Set<String> deps) {
-        Set<String> remotes = new LinkedHashSet<>();
-        for (String dep : deps) {
-            int slash = dep.indexOf('/');
-            remotes.add(slash < 0 ? dep : dep.substring(0, slash));
-        }
-        return remotes;
     }
 
     // rules_jvm_external 6.10 selects the importer by version before it reads the artifact entries.
