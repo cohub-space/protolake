@@ -8,13 +8,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import protolake.v1.BuildOperationMetadata;
+import protolake.v1.InstallLocalConfig;
 import protolake.v1.Lake;
 import protolake.v1.PhaseStatus;
 import space.cohub.vdp.protolake.initializer.CohubApiModule;
+import space.cohub.vdp.protolake.initializer.WorkspaceInitializer;
+import space.cohub.vdp.protolake.operation.InMemoryOperationManager;
 import space.cohub.vdp.protolake.model.ValidationError;
 import space.cohub.vdp.protolake.model.ValidationResult;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
+import space.cohub.vdp.protolake.util.buf.BufCommand.BufResult;
 import space.cohub.vdp.protolake.util.git.GitCommand;
 
 import java.io.ByteArrayOutputStream;
@@ -31,6 +36,12 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Validation builds against the lake's buf.lock as written: it refuses, with
@@ -87,7 +98,19 @@ class ValidationRunnerBufLockTest {
     private Path lake;
     private final List<String> calls = new ArrayList<>();
     private ValidationRunner runner;
-    private List<String> buildOutput = List.of();
+
+    // buf 1.56.0: 0001–0003 and 1048 (clean), 0025/0026/1008 (registry),
+    // 0007/0008/1052 (compiler, lint and breaking findings), 0045 (format).
+    private static final BufResult OK = new BufResult(0, List.of(), List.of());
+    private static final String REGISTRY = "Failure: the server hosted at that remote is unavailable.";
+    private static final String IMPORT = "demo/v1/thing.proto:3:8:import \"google/api/annotations.proto\": file does not exist";
+    private static final String DECODE = "Failure: decode buf.lock: could not unmarshal as YAML:"
+            + " yaml: line 2: did not find expected node content";
+    private static final BufResult UNAVAILABLE = new BufResult(1, List.of(), List.of(REGISTRY));
+    private BufResult buildResult = OK;
+    private BufResult lintResult = OK;
+    private BufResult breakingResult = OK;
+    private BufResult formatResult = OK;
     private IOException breakingFailure;
 
     private static final String PORT = "bsr.corp.example:8443/acme/common";
@@ -110,30 +133,30 @@ class ValidationRunnerBufLockTest {
         runner.cohubApiModule = new CohubApiModule(module.toString());
         runner.bufCommand = new BufCommand() {
             @Override
-            public List<String> build(Path directory) {
+            public BufResult build(Path directory) {
                 calls.add("build " + where(directory));
-                return buildOutput;
+                return buildResult;
             }
 
             @Override
-            public List<String> lint(Path directory, List<String> excludePaths) {
+            public BufResult lint(Path directory, List<String> excludePaths) {
                 calls.add("lint " + where(directory));
-                return List.of();
+                return lintResult;
             }
 
             @Override
-            public List<String> breaking(Path directory, String against) throws IOException {
+            public BufResult breaking(Path directory, String against) throws IOException {
                 calls.add("breaking " + where(directory));
                 if (breakingFailure != null) {
                     throw breakingFailure;
                 }
-                return List.of();
+                return breakingResult;
             }
 
             @Override
-            public List<String> format(Path directory, boolean diff) {
+            public BufResult format(Path directory, boolean diff) {
                 calls.add("format " + where(directory));
-                return List.of();
+                return formatResult;
             }
 
             @Override
@@ -260,7 +283,8 @@ class ValidationRunnerBufLockTest {
     void aBufBuildFailureGetsPinAdviceOnlyAfterAnUncheckedReference(boolean unchecked) throws IOException {
         Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps:\n  - " + (unchecked ? PORT : GOOGLEAPIS) + "\n");
         Files.writeString(lake.resolve("buf.lock"), LOCK_V1);
-        buildOutput = List.of("demo.proto: import could not be resolved");
+        List<String> buildOutput = List.of(IMPORT);
+        buildResult = new BufResult(100, List.of(), buildOutput);
 
         ValidationResult result = validate();
 
@@ -284,6 +308,131 @@ class ValidationRunnerBufLockTest {
         assertThat(failure.getCause()).isSameAs(breakingFailure);
         assertThat(failure.getMessage()).isEqualTo(unchecked ? "Validation failed. " + ADVICE : "Validation failed");
         assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
+    @Test
+    void failedBuildStopsBeforeLint() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), config("v1", false));
+        Files.writeString(lake.resolve("buf.lock"), LOCK_V1);
+        buildResult = UNAVAILABLE;
+
+        assertCommandError(validate(), "buf build failed with exit code 1: " + REGISTRY);
+        assertThat(calls).containsExactly("build lake");
+    }
+
+    @Test
+    void failedLintStopsBeforeBreaking() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        lintResult = UNAVAILABLE;
+
+        assertCommandError(validate(), "buf lint failed with exit code 1: " + REGISTRY);
+        assertThat(calls).containsExactly("build lake", "lint lake");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedComparisonKeepsEarlierFindingsAndConditionalAdvice(boolean unchecked) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\ndeps: [" + (unchecked ? PORT : GOOGLEAPIS) + "]\n");
+        Files.writeString(lake.resolve("buf.lock"), LOCK_V1);
+        lintResult = new BufResult(100, List.of(IMPORT), List.of());
+        breakingResult = UNAVAILABLE;
+
+        ValidationResult result = validate();
+
+        String message = "buf breaking failed with exit code 1: " + REGISTRY;
+        String lintMessage = "import \"google/api/annotations.proto\": file does not exist";
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(errors(result)).singleElement().satisfies(error -> {
+            assertThat(error.getType()).isEqualTo(ValidationError.Type.DEPENDENCY);
+            assertThat(error.getMessage()).isEqualTo(message);
+        });
+        assertThat(result.getErrors().getErrors()).extracting(ValidationError::getMessage)
+                .isEqualTo(unchecked ? List.of(lintMessage, message, ADVICE) : List.of(lintMessage, message));
+        PhaseStatus phase = result.getMetadata().getPhaseStatuses().getValidation();
+        assertThat(phase.getStatus()).isEqualTo(PhaseStatus.Status.FAILED);
+        assertThat(phase.getErrorMessage()).isEqualTo(unchecked ? message + "\n" + ADVICE : message);
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake");
+    }
+
+    @Test
+    void formatCommandFailureIsAnError() throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        formatResult = new BufResult(1, List.of(), List.of(DECODE));
+
+        assertCommandError(validate(), "buf format failed with exit code 1: " + DECODE);
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake", "format lake");
+    }
+
+    private static void assertCommandError(ValidationResult result, String message) {
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getErrors().getErrors()).singleElement().satisfies(error -> {
+            assertThat(error.getSeverity()).isEqualTo(ValidationError.Severity.ERROR);
+            assertThat(error.getType()).isEqualTo(ValidationError.Type.DEPENDENCY);
+            assertThat(error.getMessage()).isEqualTo(message);
+        });
+        PhaseStatus phase = result.getMetadata().getPhaseStatuses().getValidation();
+        assertThat(phase.getStatus()).isEqualTo(PhaseStatus.Status.FAILED);
+        assertThat(phase.getErrorMessage()).isEqualTo(message);
+        assertThat(phase.getLogLinesList()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 100})
+    void findingsStayFindingsAndValidationContinues(int findingsExit) throws IOException {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        buildResult = new BufResult(100, List.of(), List.of(IMPORT));
+        // 0008 and 1052 emitted these bytes at exit 100. The runner also accepts legacy exit 1.
+        lintResult = new BufResult(findingsExit, List.of(IMPORT), List.of());
+        breakingResult = lintResult;
+        // The first diff line from 0009 suffices for the format warning.
+        formatResult = new BufResult(0, List.of("diff -u demo/v1/thing.proto.orig demo/v1/thing.proto"), List.of());
+
+        ValidationResult result = validate();
+
+        var findings = result.getErrors().getErrors();
+        assertThat(findings).extracting(ValidationError::getType).containsExactly(ValidationError.Type.SYNTAX,
+                ValidationError.Type.LINT, ValidationError.Type.BREAKING_CHANGE, ValidationError.Type.LINT);
+        assertThat(findings).extracting(ValidationError::getSeverity).containsExactly(ValidationError.Severity.ERROR,
+                ValidationError.Severity.WARNING, ValidationError.Severity.ERROR, ValidationError.Severity.WARNING);
+        assertThat(findings).extracting(ValidationError::getMessage).containsExactly(IMPORT,
+                "import \"google/api/annotations.proto\": file does not exist", IMPORT,
+                "Format issues found. Run 'buf format' to fix.");
+        assertThat(findings.get(1).getFile()).isEqualTo("demo/v1/thing.proto");
+        assertThat(findings.get(1).getLine()).isEqualTo(3);
+        assertThat(findings.get(1).getColumn()).isEqualTo(8);
+        assertThat(result.getMetadata().getPhaseStatuses().getValidation().getErrorMessage())
+                .isEqualTo("Validation failed with 2 errors");
+        assertThat(calls).containsExactly("build lake", "lint lake", "breaking lake", "format lake");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"lake", "lake/demo"})
+    void buildTargetStoresBufsDiagnosticInTheValidationPhase(String target) throws Exception {
+        Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        buildResult = UNAVAILABLE;
+        Lake resource = Lake.newBuilder().setName("lakes/lake").build();
+        String operation = "lakes/lake/operations/build";
+        BuildOrchestrator orchestrator = new BuildOrchestrator();
+        orchestrator.validationRunner = runner;
+        orchestrator.workspaceInitializer = mock(WorkspaceInitializer.class);
+        orchestrator.gazelleRunner = mock(GazelleRunner.class);
+        when(orchestrator.gazelleRunner.runForLake(eq(resource), any())).thenAnswer(call -> call.getArgument(1));
+        orchestrator.operationManager = mock(InMemoryOperationManager.class);
+        when(orchestrator.operationManager.get(operation)).thenReturn(BuildOperationMetadata.getDefaultInstance());
+
+        try {
+            var failure = assertThrows(BuildOrchestrator.BuildException.class, () -> orchestrator.buildTarget(
+                    resource, target, false, InstallLocalConfig.getDefaultInstance(), operation, null));
+            String message = "buf build failed with exit code 1: " + REGISTRY;
+            assertThat(failure.getErrors().getErrors()).extracting(ValidationError::getMessage).containsExactly(message);
+            var metadata = ArgumentCaptor.forClass(BuildOperationMetadata.class);
+            verify(orchestrator.operationManager, atLeastOnce()).updateMetadata(eq(operation), metadata.capture());
+            PhaseStatus phase = metadata.getValue().getPhaseStatuses().getValidation();
+            assertThat(phase.getStatus()).isEqualTo(PhaseStatus.Status.FAILED);
+            assertThat(phase.getErrorMessage()).isEqualTo(message);
+        } finally {
+            orchestrator.shutdown();
+        }
     }
 
     @Test

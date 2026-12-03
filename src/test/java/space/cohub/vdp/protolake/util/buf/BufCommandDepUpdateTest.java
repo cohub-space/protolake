@@ -86,6 +86,21 @@ class BufCommandDepUpdateTest {
                 .hasMessageStartingWith("buf dep update failed: Cannot run program \"" + buf.bufCommand + "\"");
     }
 
+    @Test
+    void validationReceivesBufsExitAndOriginalStreams() throws IOException {
+        // buf 1.56.0 returned the same import error on opposite streams in 0007 and 0008.
+        String diagnostic = "demo/v1/thing.proto:3:8:import \"google/api/annotations.proto\": file does not exist";
+        BufCommand buf = fakeBuf(100, "printf '%s\\n' '" + diagnostic + "' >&2");
+        assertThat(buf.build(lake)).isEqualTo(new BufCommand.BufResult(100, List.of(), List.of(diagnostic)));
+        assertThat(Files.readAllLines(record)).containsExactly(lake.toRealPath().toString(), "build");
+
+        buf = fakeBuf(100, "printf '%s\\n' '" + diagnostic + "'");
+        assertThat(buf.lint(lake, List.of("provided.proto")))
+                .isEqualTo(new BufCommand.BufResult(100, List.of(diagnostic), List.of()));
+        assertThat(Files.readAllLines(record)).containsExactly(lake.toRealPath().toString(),
+                "lint --exclude-path provided.proto");
+    }
+
     private BufCommand fakeBuf(int code) throws IOException {
         return fakeBuf(code, "printf 'Failure: could not resolve buf.build/acme/missing\\n' >&2");
     }

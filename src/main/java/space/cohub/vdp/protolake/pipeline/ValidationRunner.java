@@ -7,6 +7,7 @@ import space.cohub.vdp.protolake.model.ValidationResult;
 
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
+import space.cohub.vdp.protolake.util.buf.BufCommand.BufResult;
 import space.cohub.vdp.protolake.util.git.GitCommand;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -77,6 +78,8 @@ public class ValidationRunner {
      * - Lint violations
      * - Breaking changes
      * - Format consistency (warnings only)
+     * When buf reports a command failure, the checks stop and its diagnostic is returned
+     * in the validation result and phase status.
      */
     public ValidationResult validateLake(protolake.v1.Lake lake, boolean skipValidation, BuildOperationMetadata metadata) throws IOException {
         if (skipValidation) {
@@ -125,6 +128,7 @@ public class ValidationRunner {
         List<ValidationError> errors = new ArrayList<>();
         List<String> unchecked = new ArrayList<>();
         ProvidedProtoOverlay overlay = null;
+        String commandError = null;
 
         if (Files.exists(lakePath.resolve(BufLock.WORKSPACE_FILE))) {
             LOG.warn(BufLock.WORKSPACE_WARNING);
@@ -195,74 +199,54 @@ public class ValidationRunner {
             validationStatus.setSubPhase("Running format checks");
             List<ValidationError> formatErrors = runBufFormat(lakePath, logs);
             errors.addAll(formatErrors);
-
-            // Update status based on results
-            boolean hasErrors = errors.stream()
-                .anyMatch(e -> e.getSeverity() == ValidationError.Severity.ERROR);
-
-            if (!hasErrors) {
-                validationStatus
-                    .setStatus(PhaseStatus.Status.SUCCEEDED)
-                    .setEndTime(Timestamp.newBuilder()
-                        .setSeconds(Instant.now().getEpochSecond())
-                        .build());
-            } else {
-                validationStatus
-                    .setStatus(PhaseStatus.Status.FAILED)
-                    .setEndTime(Timestamp.newBuilder()
-                        .setSeconds(Instant.now().getEpochSecond())
-                        .build());
-                String errorSummary = String.format("Validation failed with %d errors",
-                    errors.stream().filter(e -> e.getSeverity() == ValidationError.Severity.ERROR).count());
-                if (!unchecked.isEmpty()) {
-                    errors.add(ValidationError.newBuilder()
-                            .setFile(BufLock.LOCK_FILE)
-                            .setType(ValidationError.Type.DEPENDENCY)
-                            .setSeverity(ValidationError.Severity.INFO)
-                            .setMessage(PIN_ADVICE)
-                            .build());
-                    logs.add(PIN_ADVICE);
-                    errorSummary += ". " + PIN_ADVICE;
-                }
-                validationStatus.setErrorMessage(errorSummary);
-            }
-
-            validationStatus.addAllLogLines(logs);
-
-            // Create updated metadata
-            BuildOperationMetadata updatedMetadata = metadata.toBuilder()
-                .setPhaseStatuses(metadata.getPhaseStatuses().toBuilder()
-                    .setValidation(validationStatus.build())
-                    .build())
-                .build();
-
-            return buildValidationResult(errors, updatedMetadata);
-
-        } catch (Exception e) {
-            // Mark validation as failed
-            validationStatus
-                .setStatus(PhaseStatus.Status.FAILED)
-                .setEndTime(Timestamp.newBuilder()
-                    .setSeconds(Instant.now().getEpochSecond())
-                    .build())
-                .setErrorMessage("Validation failed: " + e.getMessage())
-                .addAllLogLines(logs);
-
-            if (e instanceof BufFailure failure) {
+        } catch (BufFailure failure) {
+            if (failure.getCause() != null) {
                 throw new IOException(unchecked.isEmpty() ? "Validation failed" : "Validation failed. " + PIN_ADVICE,
                         failure.getCause());
             }
+            commandError = failure.getMessage();
+            errors.add(ValidationError.newBuilder()
+                    .setFile(".")
+                    .setType(ValidationError.Type.DEPENDENCY)
+                    .setSeverity(ValidationError.Severity.ERROR)
+                    .setMessage(commandError)
+                    .build());
+        } catch (Exception e) {
             throw new IOException("Validation failed", e);
         } finally {
             if (overlay != null) {
                 closeQuietly(overlay);
             }
         }
+
+        long errorCount = errors.stream().filter(e -> e.getSeverity() == ValidationError.Severity.ERROR).count();
+        validationStatus.setEndTime(Timestamp.newBuilder().setSeconds(Instant.now().getEpochSecond()));
+        if (errorCount == 0) {
+            validationStatus.setStatus(PhaseStatus.Status.SUCCEEDED);
+        } else {
+            String summary = commandError != null ? commandError : "Validation failed with " + errorCount + " errors";
+            if (!unchecked.isEmpty()) {
+                errors.add(ValidationError.newBuilder()
+                        .setFile(BufLock.LOCK_FILE)
+                        .setType(ValidationError.Type.DEPENDENCY)
+                        .setSeverity(ValidationError.Severity.INFO)
+                        .setMessage(PIN_ADVICE)
+                        .build());
+                logs.add(PIN_ADVICE);
+                summary += (commandError == null ? ". " : "\n") + PIN_ADVICE;
+            }
+            validationStatus.setStatus(PhaseStatus.Status.FAILED).setErrorMessage(summary);
+        }
+        validationStatus.addAllLogLines(logs);
+        BuildOperationMetadata updatedMetadata = metadata.toBuilder()
+                .setPhaseStatuses(metadata.getPhaseStatuses().toBuilder().setValidation(validationStatus))
+                .build();
+        return buildValidationResult(errors, updatedMetadata);
     }
 
     @FunctionalInterface
     private interface BufInvocation {
-        List<String> run() throws IOException;
+        BufResult run() throws IOException;
     }
 
     // Git and overlay preparation can also throw. Only a failed buf invocation gets lock advice.
@@ -270,14 +254,42 @@ public class ValidationRunner {
         BufFailure(IOException cause) {
             super(cause.getMessage(), cause);
         }
+
+        BufFailure(String message) {
+            super(message);
+        }
     }
 
-    private static List<String> bufOutput(BufInvocation invocation) throws BufFailure {
+    private static List<String> bufOutput(String command, BufInvocation invocation) throws BufFailure {
+        BufResult result;
         try {
-            return invocation.run();
+            result = invocation.run();
         } catch (IOException failure) {
             throw new BufFailure(failure);
         }
+        int exit = result.exitCode();
+        if (exit == 0) {
+            return command.equals("build") ? List.of() : result.stdout();
+        }
+
+        // Build reports compiler diagnostics on stderr at exit 100. Lint and breaking put
+        // findings on stdout, including with the older exit 1 convention.
+        List<String> findings = switch (command) {
+            case "build" -> exit == 100 ? result.stderr() : List.of();
+            case "lint", "breaking" -> result.stdout();
+            default -> List.of();
+        };
+        boolean findingExit = exit == 100 || (exit == 1
+                && result.stderr().stream().noneMatch(line -> line.startsWith("Failure: ")));
+        if (findingExit && findings.stream().anyMatch(line -> !line.isBlank())) {
+            return findings;
+        }
+        String detail = String.join("\n", result.stderr());
+        if (detail.isBlank()) {
+            detail = String.join("\n", result.stdout());
+        }
+        throw new BufFailure("buf " + command + " failed with exit code " + exit
+                + (detail.isBlank() ? " and printed no diagnostic" : ": " + detail));
     }
 
     /**
@@ -286,7 +298,7 @@ public class ValidationRunner {
     private List<ValidationError> runBufBuild(Path directory, List<String> logs) throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> buildErrors = bufOutput(() -> bufCommand.build(directory));
+        List<String> buildErrors = bufOutput("build", () -> bufCommand.build(directory));
         if (!buildErrors.isEmpty()) {
             String errorMessage = String.join("\n", buildErrors);
             logs.add("Compilation errors found:\n" + errorMessage);
@@ -309,7 +321,7 @@ public class ValidationRunner {
             throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> lintOutput = bufOutput(() -> bufCommand.lint(directory, excluded));
+        List<String> lintOutput = bufOutput("lint", () -> bufCommand.lint(directory, excluded));
         for (String line : lintOutput) {
             ValidationError error = parseBufLintLine(line);
             if (error != null) {
@@ -351,13 +363,13 @@ public class ValidationRunner {
         java.util.Optional<ProvidedProtoOverlay.BreakingInputs> provided = ProvidedProtoOverlay.breakingInputs(
             directory, gitCommand, baseline.get(), cohubApiModule.path(), CohubApiModule.IMPORT_PATHS);
         if (provided.isEmpty()) {
-            breakingOutput = bufOutput(() -> bufCommand.breaking(directory, gitRefInput(baseline.get())));
+            breakingOutput = bufOutput("breaking", () -> bufCommand.breaking(directory, gitRefInput(baseline.get())));
         } else {
             ProvidedProtoOverlay.BreakingInputs inputs = provided.get();
             try {
                 logs.add("buf breaking compares against " + baseline.get() + ", both sides holding "
                     + String.join(", ", inputs.providedPaths()) + " (the baseline the protolake image's copy)");
-                breakingOutput = bufOutput(() -> bufCommand.breaking(inputs.input(), inputs.against().toString()));
+                breakingOutput = bufOutput("breaking", () -> bufCommand.breaking(inputs.input(), inputs.against().toString()));
             } finally {
                 closeQuietly(inputs);
             }
@@ -423,7 +435,7 @@ public class ValidationRunner {
     private List<ValidationError> runBufFormat(Path directory, List<String> logs) throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        List<String> formatOutput = bufOutput(() -> bufCommand.format(directory, true));
+        List<String> formatOutput = bufOutput("format", () -> bufCommand.format(directory, true));
         if (!formatOutput.isEmpty()) {
             errors.add(ValidationError.newBuilder()
                 .setType(ValidationError.Type.LINT)
