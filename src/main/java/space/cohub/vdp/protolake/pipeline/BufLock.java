@@ -108,7 +108,7 @@ public class BufLock {
         lake = lake.toRealPath();
         String remedy = " Add a .proto file in each configured module's included paths, then retry creation.";
         if (Files.exists(lake.resolve(WORKSPACE_FILE))) {
-            throw new IOException("Lake creation cannot place a temporary proto for " + WORKSPACE_FILE
+            throw new FirstLockRefusal("Lake creation cannot place a temporary proto for " + WORKSPACE_FILE
                     + ". Initialize a separate lake with the default layout, then copy your workspace and sources"
                     + " into it and run ./protolakew pin.");
         }
@@ -117,9 +117,9 @@ public class BufLock {
         try {
             config = parse(Files.readAllBytes(regularFile(configFile)));
         } catch (FormatException e) {
-            throw new IOException("Correct buf.yaml before lake creation: " + e.getMessage(), e);
+            throw new FirstLockRefusal("Correct buf.yaml before lake creation: " + e.getMessage(), e);
         } catch (IOException e) {
-            throw new IOException("Could not read " + configFile + " (" + e + "). Supply a readable buf.yaml"
+            throw new FirstLockRefusal("Could not read " + configFile + " (" + e + "). Supply a readable buf.yaml"
                     + " or a link to one and retry creation.", e);
         }
         if (config == null) {
@@ -136,7 +136,7 @@ public class BufLock {
             return List.of(lake);
         }
         if (!modules.isArray() || modules.isEmpty()) {
-            throw new IOException("Expected a nonempty modules list in buf.yaml. Correct the module paths and retry.");
+            throw new FirstLockRefusal("Expected a nonempty modules list in buf.yaml. Correct the module paths and retry.");
         }
         List<Path> roots = new ArrayList<>();
         for (JsonNode module : modules) {
@@ -147,12 +147,23 @@ public class BufLock {
             Path root = lake.resolve(path).normalize();
             if (path.isBlank() || !root.startsWith(lake) || !Files.isDirectory(root)
                     || !root.toRealPath().startsWith(lake)) {
-                throw new IOException("Cannot place a temporary proto in buf.yaml module path "
+                throw new FirstLockRefusal("Cannot place a temporary proto in buf.yaml module path "
                         + printable(path) + ". Supply an existing module directory within the lake." + remedy);
             }
             roots.add(root);
         }
         return roots;
+    }
+
+    /** The supplied workspace or buf.yaml prevents creation of the first lock. */
+    public static final class FirstLockRefusal extends IOException {
+        private FirstLockRefusal(String message) {
+            super(message);
+        }
+
+        private FirstLockRefusal(String message, Exception cause) {
+            super(message, cause);
+        }
     }
 
     // The v1 template excludes only siblings of the temporary proto placed at the lake root.

@@ -9,6 +9,8 @@ import jakarta.enterprise.inject.Any;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import protolake.v1.CreateLakeRequest;
 import protolake.v1.DeleteLakeRequest;
 import protolake.v1.Lake;
@@ -89,6 +91,62 @@ class LakeCreationServiceTest {
         assertThat(Files.readString(aside.resolve("README.md"))).isEqualTo("original notes");
         assertThat(Files.readString(dir.resolve("buf.lock"))).isEqualTo("version: v1\n");
         verify(buf).depUpdate(dir);
+    }
+
+    @Test
+    void unreadableBufConfigIsAPrecondition() throws IOException {
+        Lake lake = Lake.newBuilder().setName("lakes/demo").setLakePrefix(base.toString()).build();
+        Path dir = Files.createDirectory(base.resolve("demo"));
+        Path config = Files.createDirectory(dir.resolve("buf.yaml"));
+
+        Reply<Lake> reply = new Reply<>();
+        service.createLake(CreateLakeRequest.newBuilder().setLake(lake).build(), reply);
+        Status status = reply.status();
+        assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(status.getDescription()).isEqualTo("Failed to create lake: Could not read " + config.toRealPath()
+                + " (java.io.IOException: expected a regular file or a link to one)."
+                + " Supply a readable buf.yaml or a link to one and retry creation.");
+        assertThat(config).isDirectory();
+        assertThat(dir.resolve("lake.yaml")).doesNotExist();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unparseable", "workspace", "empty modules", "missing module"})
+    void firstLockConfigurationRefusalsReachTheClient(String input) throws IOException {
+        Lake lake = Lake.newBuilder().setName("lakes/demo").setLakePrefix(base.toString()).build();
+        Path dir = Files.createDirectory(base.resolve("demo"));
+        Path config = dir.resolve("buf.yaml");
+        String refusal = switch (input) {
+            case "unparseable" -> {
+                Files.write(config, new byte[]{(byte) 0xff});
+                yield "Correct buf.yaml before lake creation: it is not UTF-8: "
+                        + "java.nio.charset.MalformedInputException: Input length = 1";
+            }
+            case "workspace" -> {
+                Files.writeString(config, "version: v1\n");
+                Files.createFile(dir.resolve("buf.work.yaml"));
+                yield "Lake creation cannot place a temporary proto for buf.work.yaml."
+                        + " Initialize a separate lake with the default layout, then copy your workspace and sources"
+                        + " into it and run ./protolakew pin.";
+            }
+            case "empty modules" -> {
+                Files.writeString(config, "version: v2\nmodules: []\n");
+                yield "Expected a nonempty modules list in buf.yaml. Correct the module paths and retry.";
+            }
+            case "missing module" -> {
+                Files.writeString(config, "version: v2\nmodules: [{path: missing}]\n");
+                yield "Cannot place a temporary proto in buf.yaml module path missing."
+                        + " Supply an existing module directory within the lake."
+                        + " Add a .proto file in each configured module's included paths, then retry creation.";
+            }
+            default -> throw new AssertionError(input);
+        };
+        Reply<Lake> reply = new Reply<>();
+        service.createLake(CreateLakeRequest.newBuilder().setLake(lake).build(), reply);
+        Status status = reply.status();
+        assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(status.getDescription()).isEqualTo("Failed to create lake: " + refusal);
+        assertThat(dir.resolve("lake.yaml")).doesNotExist();
     }
 
     @Test

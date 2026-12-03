@@ -12,9 +12,11 @@ import space.cohub.vdp.protolake.util.git.GitCommand;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
 
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,6 +26,7 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 /** Exercises creation with a strict local buf stand-in and records the commit boundary. */
 class LakeInitializerBufLockTest {
@@ -183,6 +186,37 @@ class LakeInitializerBufLockTest {
             assertThat(files.toList()).isEmpty();
         }
         assertThat(Files.exists(lake.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void refusesAnUnsearchableOutputDirectoryBeforeWriting() throws IOException {
+        Path lake = Files.createDirectory(base.resolve("demo"));
+        Path github = Files.createDirectory(lake.resolve(".github"));
+        Path seed = Files.writeString(Files.createDirectory(github.resolve("workflows")).resolve("release.yml"), "mine");
+        Files.setLastModifiedTime(lake, FileTime.fromMillis(1_000_000));
+        var modified = Files.getLastModifiedTime(lake);
+        var permissions = Files.getPosixFilePermissions(github);
+        try {
+            Files.setPosixFilePermissions(github, Set.of());
+            assertThat(Files.getPosixFilePermissions(github)).isEmpty();
+            if (Files.isExecutable(github)) {
+                assertThat(Files.readString(seed)).isEqualTo("mine");
+                String reason = "This account can search a mode-000 directory.";
+                System.out.println(reason);
+                abort(reason);
+            }
+            assertThatThrownBy(() -> Files.readAttributes(seed, "basic:isRegularFile"))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                    .isInstanceOf(LakeInitializer.CreationConflict.class)
+                    .hasMessageContaining("These entries are in the way: [" + github + "]");
+            assertThat(steps).isEmpty();
+            assertThat(lake.resolve("lake.yaml")).doesNotExist();
+            assertThat(Files.getLastModifiedTime(lake)).isEqualTo(modified);
+        } finally {
+            Files.setPosixFilePermissions(github, permissions);
+        }
+        assertThat(Files.readString(seed)).isEqualTo("mine");
     }
 
     @Test
@@ -524,6 +558,11 @@ class LakeInitializerBufLockTest {
                     toolsWritable = Files.isWritable(tools);
                 }
                 if (renderFails) {
+                    // Keep the marker's write distinguishable from its reservation even on coarse clocks.
+                    Path marker = root.resolve("lake.yaml");
+                    var written = Files.getLastModifiedTime(marker);
+                    Files.setLastModifiedTime(marker, FileTime.from(written.toInstant().plusSeconds(60)));
+                    assertThat(Files.getLastModifiedTime(marker)).isGreaterThan(written);
                     Files.createDirectories(root.resolve("tools/bundler"));
                     Files.writeString(root.resolve("tools/bundler/wheel_builder_generated.py"), "partial render");
                     Files.writeString(root.resolve("tools/bundler/notes"), "keep this");

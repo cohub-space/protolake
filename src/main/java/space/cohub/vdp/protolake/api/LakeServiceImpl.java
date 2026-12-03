@@ -8,6 +8,7 @@ import io.quarkus.grpc.GrpcService;
 import space.cohub.vdp.protolake.initializer.LakeInitializer;
 import space.cohub.vdp.protolake.operation.CancellationToken;
 import space.cohub.vdp.protolake.operation.InMemoryOperationManager;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.pipeline.BuildOrchestrator;
 import space.cohub.vdp.protolake.storage.StorageService;
 import space.cohub.vdp.protolake.util.BundleUtil;
@@ -87,8 +88,9 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
                     .withCause(e).asRuntimeException());
         } catch (Exception e) {
             LOG.errorf(e, "Failed to create lake: %s", request.getLake().getName());
+            Status status = e instanceof BufLock.FirstLockRefusal ? Status.FAILED_PRECONDITION : Status.INTERNAL;
             responseObserver.onError(
-                Status.INTERNAL
+                status
                     .withDescription("Failed to create lake: " + e.getMessage())
                     .withCause(e)
                     .asRuntimeException()
