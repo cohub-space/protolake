@@ -11,33 +11,39 @@ import org.jboss.logging.Logger;
 import protolake.v1.Lake;
 import protolake.v1.LakeConfig;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
-import java.util.HashMap;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Handles the initialization of new ProtoLakes.
- *
- * This includes creating the directory structure, initializing git,
- * setting up the Bazel workspace, creating initial configuration files, and
- * writing the buf.lock that validation builds against, with one buf dep
- * update that reads buf.build.
+ * Creates a lake and commits its initial workspace and first buf.lock.
+ * An existing folder may supply proto sources and a buf.yaml.
  */
 @ApplicationScoped
 public class LakeInitializer {
     private static final Logger LOG = Logger.getLogger(LakeInitializer.class);
-    // Exact output names keep unrelated entries in shared directories outside rollback.
-    private static final List<String> CREATION_OUTPUTS = List.of(".git", "MODULE.bazel", "BUILD.bazel",
+    static final List<String> CREATION_DIRECTORIES = List.of("bundles", "common");
+    static final List<String> CREATION_OUTPUTS = List.of("lake.yaml", ".git", "README.md", "buf.lock");
+    static final List<String> WORKSPACE_OUTPUTS = List.of("MODULE.bazel", "BUILD.bazel",
             ".bazelrc.remote-cache", "package.json", "pnpm-lock.yaml", "protolakew",
-            "buf.lock", "release-please-config.json", "README.md",
+            "release-please-config.json",
             "tools/BUILD.bazel", "tools/api_specs.bzl", "tools/proto_bundle.bzl", "tools/es_proto.bzl",
             "tools/protoc-gen-es-wrapper_generated.sh", "tools/pkg_editor_generated.py", "tools/gazelle_wrapper_generated.py",
             "tools/check_lockfile_generated.py", "tools/api_specs/api_specs_generated.py",
@@ -47,8 +53,8 @@ public class LakeInitializer {
             "tools/publish/pom_generator_generated.py", "tools/publish/pypi_publisher_generated.py",
             "tools/publish/npm_publisher_generated.py", "tools/publish/proto_loader_publisher_generated.py",
             "tools/publish/publisher_utils_generated.py");
-    // The render skips these when Files.exists follows their path to an existing entry.
-    private static final List<String> SEEDED_OUTPUTS = List.of(".bazelrc", "buf.gen.yaml", ".release-please-manifest.json",
+    // The workspace keeps each seed when its path resolves to an existing entry.
+    static final List<String> SEEDED_OUTPUTS = List.of("buf.yaml", ".bazelrc", "buf.gen.yaml", ".release-please-manifest.json",
             ".github/workflows/release.yml", ".github/workflows/publish-bundle.yml", ".github/workflows/pr-title-lint.yml");
 
     @ConfigProperty(name = "protolake.storage.base-path", defaultValue = "/var/protolake/lakes")
@@ -77,8 +83,9 @@ public class LakeInitializer {
     }
 
     /**
-     * Initializes a new lake with all necessary setup.
-     * Returns a Lake proto message with lake_prefix set.
+     * Returns the initialized lake, including its requested prefix.
+     * @throws CreationConflict if an existing entry blocks creation
+     * @throws IOException if creation fails, with the rollback account when creation has started
      */
     public Lake initializeLake(String name, String displayName, String description,
                              LakeConfig config, String lakePrefix)
@@ -110,151 +117,326 @@ public class LakeInitializer {
         
         Lake lake = lakeBuilder.build();
 
-        // Calculate lake path using the util method
         Path lakePath = LakeUtil.getLocalPath(lake, basePath);
-        
-        if (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)) {
-            throw new IllegalStateException("Lake already initialized at: " + lakePath);
-        }
-        Files.createDirectories(lakePath.getParent());
-        boolean existing;
-        try {
-            Files.createDirectory(lakePath);
-            existing = false;
-        } catch (FileAlreadyExistsException e) {
-            if (!Files.isDirectory(lakePath, LinkOption.NOFOLLOW_LINKS)) {
-                throw new IOException("Expected a directory at " + lakePath + ". Move the existing entry aside and retry.", e);
-            }
-            existing = true;
-        }
-        boolean creatingBufConfig = Files.notExists(lakePath.resolve("buf.yaml"), LinkOption.NOFOLLOW_LINKS);
+
+        Creation creation = new Creation(lakePath);
+        creation.checkDestination();
+        boolean creatingBufConfig = attributes(lakePath.resolve("buf.yaml")) == null;
         List<Path> roots = creatingBufConfig ? List.of(lakePath) : BufLock.firstLockModuleRoots(lakePath);
-        // Reserve this lake before any renderer or git operation can write to it.
-        Files.createFile(lakePath.resolve("lake.yaml"));
-
-        boolean writingFirstBufLock = false;
-        LakeCreationBackup saved = null;
         try {
-            var worktreeIndex = gitCommand.sharedWorktreeIndex(lakePath);
-            if (existing) {
-                List<String> outputs = new ArrayList<>(CREATION_OUTPUTS);
-                for (String nameToSeed : SEEDED_OUTPUTS) {
-                    if (!Files.exists(lakePath.resolve(nameToSeed))) {
-                        outputs.add(nameToSeed);
-                    }
-                }
-                if (worktreeIndex.isPresent()) {
-                    outputs.remove(".git");
-                }
-                saved = LakeCreationBackup.prepare(lakePath, outputs);
-            }
-            // Initialize git repository
-            if (worktreeIndex.isEmpty()) {
-                gitCommand.init(lakePath);
-                gitCommand.config(lakePath, "user.name", gitUserName);
-                gitCommand.config(lakePath, "user.email", gitUserEmail);
-            }
-
-            // Generate lake.yaml configuration
+            creation.ensureDirectory(lakePath);
+            // Two callers can pass preflight together. Only one can reserve lake.yaml.
+            creation.reserve("lake.yaml");
             generateLakeYaml(lake);
-
-            // Initialize Bazel workspace (also generates protolakew)
-            workspaceInitializer.initializeWorkspace(lake);
-
-            // Create initial directory structure
-            createDirectoryStructure(lakePath, name);
-
-            // The lake's first buf.lock goes into its first commit: validation reads the
-            // lock as written and never updates it.
-            writingFirstBufLock = true;
-            writeFirstBufLock(lakePath, creatingBufConfig, roots);
-            writingFirstBufLock = false;
-
-            // Initial git commit
-            String message = "Initialize ProtoLake: " + name;
-            if (worktreeIndex.isEmpty()) {
-                gitCommand.addAll(lakePath);
-                gitCommand.commit(lakePath, message);
-            } else {
-                Path index = worktreeIndex.orElseThrow();
-                saved.preserveIndex(index);
-                gitCommand.commitWorktreeLake(lakePath, index, gitUserName, gitUserEmail, message);
+            for (String directory : CREATION_DIRECTORIES) {
+                creation.ensureDirectory(lakePath.resolve(directory));
             }
-
-            if (saved != null) {
-                try {
-                    saved.discard();
-                } catch (IOException e) {
-                    LOG.warnf(e, "Lake committed, but its private initialization backup could not be removed: %s", e);
-                }
+            try (var record = creation.observeWorkspace()) {
+                workspaceInitializer.initializeWorkspace(lake);
             }
+            creation.reserve("README.md");
+            templateEngine.renderToFile("lake-readme.md.tmpl", Map.of("lakeName", name), lakePath.resolve("README.md"));
+
+            writeFirstBufLock(creation, creatingBufConfig, roots);
+
+            // A failed render or registry read needs no Git cleanup. Reserve .git exclusively
+            // before handing it to Git, whose internal files are outside our output list.
+            creation.record(Files.createDirectory(lakePath.resolve(".git")));
+            gitCommand.init(lakePath);
+            gitCommand.config(lakePath, "user.name", gitUserName);
+            gitCommand.config(lakePath, "user.email", gitUserEmail);
+            gitCommand.addAll(lakePath);
+            gitCommand.commit(lakePath, "Initialize ProtoLake: " + name);
             LOG.infof("Successfully initialized lake: %s at %s", name, lakePath);
             return lake;
-
         } catch (Exception e) {
-            // Cleanup on failure
-            LOG.errorf(e, "Failed to initialize lake: %s. Cleaning up.", name);
-            // Preparation can itself fail after moving some originals, before returning saved.
-            boolean recoveryRequired = e instanceof LakeCreationBackup.RecoveryRequired;
-            try {
-                if (existing && !recoveryRequired) {
-                    if (saved != null) {
-                        saved.restore();
-                    }
-                    if (creatingBufConfig) {
-                        Files.deleteIfExists(lakePath.resolve("buf.yaml"));
-                    }
-                    Files.deleteIfExists(lakePath.resolve("lake.yaml"));
-                } else if (!existing) {
-                    deleteDirectory(lakePath);
-                }
-            } catch (Exception ex) {
-                recoveryRequired = ex instanceof LakeCreationBackup.RecoveryRequired;
-                e.addSuppressed(ex);
-                LOG.errorf(ex, "Failed to cleanup after initialization failure");
-            }
-            String cause = e.getMessage();
+            LOG.errorf(e, "Failed to initialize lake: %s", name);
+            StringBuilder account = new StringBuilder("Failed to initialize lake: ").append(e.getMessage());
             for (Throwable cleanup : e.getSuppressed()) {
-                cause += "\nCleanup failed: " + cleanup.getMessage();
+                account.append("\nCleanup failed: ").append(cleanup.getMessage());
             }
-            if (!recoveryRequired && writingFirstBufLock) {
-                if (existing) {
-                    cause += "\nOriginal files remain at " + lakePath + ".";
-                } else if (Files.notExists(lakePath, LinkOption.NOFOLLOW_LINKS)) {
-                    cause += "\nThe new lake directory was removed.";
-                }
-            }
-            if (!recoveryRequired && (Files.exists(lakePath.resolve("lake.yaml"), LinkOption.NOFOLLOW_LINKS)
-                    || (!existing && Files.exists(lakePath, LinkOption.NOFOLLOW_LINKS)))) {
-                cause += "\nMove " + lakePath + " aside before retrying so its remaining files are preserved.";
-            }
-            if (!recoveryRequired && writingFirstBufLock) {
-                cause += " Retry lake creation after correcting the cause above.";
-            }
-            throw new IOException("Failed to initialize lake: " + cause, e);
+            creation.rollback(account, this::deleteCreatedEntry);
+            throw new IOException(account.toString(), e);
         }
     }
 
-    private void writeFirstBufLock(Path lake, boolean creatingBufConfig, List<Path> roots) throws IOException {
+    /** A caller can retry creation after clearing the conflicting entries. */
+    public static final class CreationConflict extends IOException {
+        CreationConflict(Path lake, Set<Path> entries) {
+            super("Cannot create lake at " + lake + ". These entries are in the way: " + entries
+                    + ". An interrupted init or a DeleteLake that kept files can leave these entries."
+                    + " If creation is still running, wait for it to finish."
+                    + " Move the named entries aside, then run init or CreateLake again."
+                    + " Or copy your proto sources and buf.yaml, if present, into an empty lake folder"
+                    + " and create there.");
+        }
+    }
+
+    private static BasicFileAttributes attributes(Path path) throws IOException {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+    }
+
+    @FunctionalInterface
+    private interface DeleteEntry {
+        void delete(Path entry) throws IOException;
+    }
+
+    void deleteCreatedEntry(Path entry) throws IOException {
+        Files.delete(entry);
+    }
+
+    private static final class Creation {
+        final Path lake;
+        final Set<Path> workspaceDirectories = new LinkedHashSet<>();
+        final Map<Path, BasicFileAttributes> created = new LinkedHashMap<>();
+        final List<Path> removed = new ArrayList<>();
+
+        Creation(Path lake) {
+            this.lake = lake;
+            for (String name : workspaceNames()) {
+                Path parent = Path.of(name).getParent();
+                if (parent != null) {
+                    Path directory = lake;
+                    for (Path part : parent) {
+                        directory = directory.resolve(part);
+                        workspaceDirectories.add(directory);
+                    }
+                }
+            }
+        }
+
+        private static List<String> workspaceNames() {
+            List<String> names = new ArrayList<>(WORKSPACE_OUTPUTS);
+            names.addAll(SEEDED_OUTPUTS);
+            return names;
+        }
+
+        void checkDestination() throws IOException {
+            Set<Path> conflicts = new LinkedHashSet<>();
+            Set<Path> blocked = new LinkedHashSet<>();
+            var root = attributes(lake);
+            if (root == null) {
+                return;
+            }
+            if (!root.isDirectory() || !Files.isExecutable(lake)) {
+                throw new CreationConflict(lake, Set.of(lake));
+            }
+            Set<Path> directories = new LinkedHashSet<>(workspaceDirectories);
+            CREATION_DIRECTORIES.forEach(name -> directories.add(lake.resolve(name)));
+            for (Path directory : directories) {
+                if (blocked.contains(directory.getParent())) {
+                    blocked.add(directory);
+                    continue;
+                }
+                var attr = attributes(directory);
+                if (attr != null && (!attr.isDirectory() || !Files.isExecutable(directory))) {
+                    conflicts.add(directory);
+                    blocked.add(directory);
+                }
+            }
+            List<String> names = new ArrayList<>(CREATION_OUTPUTS);
+            names.addAll(workspaceNames());
+            for (String name : names) {
+                Path path = lake.resolve(name);
+                if (blocked.contains(path.getParent())) {
+                    continue;
+                }
+                var attr = attributes(path);
+                if (attr != null && (!SEEDED_OUTPUTS.contains(name) || !Files.exists(path))) {
+                    conflicts.add(path);
+                }
+            }
+            if (!conflicts.isEmpty()) {
+                throw new CreationConflict(lake, conflicts);
+            }
+        }
+
+        void ensureDirectory(Path directory) throws IOException {
+            if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+            // A configured storage base can itself be reached through a symlink.
+            if (directory.getParent() != null && !Files.isDirectory(directory.getParent())) {
+                ensureDirectory(directory.getParent());
+            }
+            try {
+                Files.createDirectory(directory);
+            } catch (FileAlreadyExistsException e) {
+                if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    return;
+                }
+                throw e;
+            }
+            record(directory);
+        }
+
+        void reserve(String name) throws IOException {
+            Path file = lake.resolve(name);
+            record(Files.createFile(file));
+        }
+
+        private void record(Path path) throws IOException {
+            var attr = attributes(path);
+            if (attr != null) {
+                created.put(path, attr);
+            }
+        }
+
+        Closeable observeWorkspace() throws IOException {
+            List<Path> absent = new ArrayList<>();
+            for (Path directory : workspaceDirectories) {
+                var attr = attributes(directory);
+                if (attr == null) {
+                    absent.add(directory);
+                } else if (!attr.isDirectory()) {
+                    throw new FileAlreadyExistsException(directory.toString());
+                }
+            }
+            for (String name : workspaceNames()) {
+                Path path = lake.resolve(name);
+                if (attributes(path) == null) {
+                    absent.add(path);
+                } else if (!SEEDED_OUTPUTS.contains(name) || !Files.exists(path)) {
+                    throw new FileAlreadyExistsException(path.toString());
+                }
+            }
+            return () -> {
+                IOException failure = null;
+                for (Path path : absent) {
+                    try {
+                        record(path);
+                    } catch (IOException e) {
+                        if (failure == null) {
+                            failure = e;
+                        } else {
+                            failure.addSuppressed(e);
+                        }
+                    }
+                }
+                if (failure != null) {
+                    throw failure;
+                }
+            };
+        }
+
+        Closeable observeLock() throws IOException {
+            Path lock = lake.resolve("buf.lock");
+            if (attributes(lock) != null) {
+                throw new FileAlreadyExistsException(lock.toString());
+            }
+            return () -> record(lock);
+        }
+
+        private static boolean sameEntry(BasicFileAttributes before, BasicFileAttributes now) {
+            return before != null && before.isDirectory() == now.isDirectory()
+                    && before.fileKey() != null && before.fileKey().equals(now.fileKey())
+                    && before.creationTime().equals(now.creationTime());
+        }
+
+        // A change in place keeps the recorded identity. An outside writer can also
+        // supply an expected output during the renderer or buf call. Both can be removed.
+        // Even inside .git, the final listing is for reporting. Unrecorded children stay.
+        void rollback(StringBuilder account, DeleteEntry deletion) {
+            List<Path> paths = new ArrayList<>(created.keySet());
+            paths.sort(Comparator.comparing((Path p) -> created.get(p).isDirectory())
+                    .thenComparing(Comparator.comparingInt(Path::getNameCount).reversed()));
+            Map<Path, String> left = new LinkedHashMap<>();
+            for (Path path : paths) {
+                try {
+                    Path parent = path.getParent();
+                    while (parent != null && parent.startsWith(lake)) {
+                        if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+                            throw new IOException("parent directory changed: " + parent);
+                        }
+                        parent = parent.getParent();
+                    }
+                    var current = attributes(path);
+                    if (current == null) {
+                        continue;
+                    }
+                    if (!sameEntry(created.get(path), current)) {
+                        left.put(path, "identity changed or could not be verified");
+                        continue;
+                    }
+                    deletion.delete(path);
+                    removed.add(path);
+                } catch (DirectoryNotEmptyException e) {
+                    left.put(path, "directory is not empty");
+                } catch (IOException | RuntimeException e) {
+                    left.put(path, "could not delete: " + e);
+                }
+            }
+            account.append("\nRemoved: ").append(removed);
+            try {
+                if (attributes(lake) != null) {
+                    Files.walkFileTree(lake, new SimpleFileVisitor<>() {
+                        @Override
+                        public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attr) {
+                            left.putIfAbsent(path, "not recorded as created by this run");
+                            return FileVisitResult.CONTINUE;
+                        }
+
+                        @Override
+                        public FileVisitResult visitFile(Path path, BasicFileAttributes attr) {
+                            left.putIfAbsent(path, "not recorded as created by this run");
+                            return FileVisitResult.CONTINUE;
+                        }
+
+                        @Override
+                        public FileVisitResult visitFileFailed(Path path, IOException e) {
+                            left.putIfAbsent(path, "could not inspect: " + e);
+                            return FileVisitResult.CONTINUE;
+                        }
+
+                        @Override
+                        public FileVisitResult postVisitDirectory(Path path, IOException e) {
+                            if (e != null) {
+                                account.append("\nCould not finish listing ").append(path).append(": ").append(e);
+                            }
+                            return FileVisitResult.CONTINUE;
+                        }
+                    });
+                }
+            } catch (IOException | RuntimeException e) {
+                account.append("\nCould not list remaining entries at ").append(lake).append(": ").append(e);
+            }
+            left.forEach((path, reason) -> account.append("\nLeft ").append(path).append(" (").append(reason).append(")."));
+            account.append("\nCorrect the cause above before retrying lake creation.");
+            if (!left.isEmpty()) {
+                account.append(" If the lake folder remains, move it aside or choose a new lake path.")
+                        .append(" Copy in any proto sources and buf.yaml you want to keep.");
+            }
+        }
+    }
+
+    private void writeFirstBufLock(Creation creation, boolean creatingBufConfig, List<Path> roots) throws IOException {
+        Path lake = creation.lake;
         List<Path> protos = new ArrayList<>();
         Exception failure = null;
         try {
             for (Path root : roots) {
                 Path proto = Files.createTempFile(root, "protolake_init_", ".proto");
+                creation.record(proto);
                 protos.add(proto);
                 String imports = creatingBufConfig
                         ? "import public \"google/api/annotations.proto\";\nimport public \"buf/validate/validate.proto\";\n"
                         : "";
                 Files.writeString(proto, "syntax = \"proto3\";\n" + imports, LinkOption.NOFOLLOW_LINKS);
             }
-            try {
-                bufLock.update(lake);
-            } catch (IOException e) {
-                String help = roots.isEmpty() ? " This buf.yaml restricts module inputs. For an empty module,"
-                        + " add a .proto file under an included module path." : "";
-                throw new IOException("First buf.lock update failed. " + e + help
-                        + "\nIf the registry was unavailable, restore access to the deps' registry"
-                        + " (buf.build for the default deps).", e);
+            try (var record = creation.observeLock()) {
+                try {
+                    bufLock.update(lake);
+                } catch (IOException e) {
+                    String help = roots.isEmpty() ? " This buf.yaml restricts module inputs. For an empty module,"
+                            + " add a .proto file under an included module path." : "";
+                    throw new IOException("First buf.lock update failed. " + e + help
+                            + "\nIf the registry was unavailable, restore access to the deps' registry"
+                            + " (buf.build for the default deps).", e);
+                }
             }
         } catch (IOException | RuntimeException e) {
             failure = e;
@@ -263,8 +445,14 @@ public class LakeInitializer {
             IOException cleanup = null;
             for (Path proto : protos) {
                 try {
-                    Files.delete(proto);
-                } catch (IOException e) {
+                    var current = attributes(proto);
+                    if (current == null || !Creation.sameEntry(creation.created.get(proto), current)) {
+                        throw new IOException("temporary entry changed or disappeared");
+                    }
+                    deleteCreatedEntry(proto);
+                    creation.created.remove(proto);
+                    creation.removed.add(proto);
+                } catch (IOException | RuntimeException e) {
                     IOException problem = new IOException("Could not remove temporary proto " + proto + ": " + e, e);
                     if (failure != null) {
                         failure.addSuppressed(problem);
@@ -420,28 +608,9 @@ public class LakeInitializer {
     }
 
     /**
-     * Creates the initial directory structure for a lake.
-     */
-    private void createDirectoryStructure(Path lakePath, String lakeName) throws IOException {
-        // Create bundles directory
-        Path bundlesPath = lakePath.resolve("bundles");
-        Files.createDirectories(bundlesPath);
-
-        // Create common directory for shared protos
-        Path commonPath = lakePath.resolve("common");
-        Files.createDirectories(commonPath);
-
-        // Create README using template with lake context
-        Map<String, Object> readmeContext = new HashMap<>();
-        readmeContext.put("lakeName", lakeName);
-        templateEngine.renderToFile("lake-readme.md.tmpl", readmeContext,
-                lakePath.resolve("README.md"));
-    }
-
-    /**
      * Recursively deletes a directory.
      */
-    void deleteDirectory(Path path) throws IOException {
+    private void deleteDirectory(Path path) throws IOException {
         if (Files.exists(path)) {
             Files.walk(path)
                     .sorted((a, b) -> b.compareTo(a)) // Reverse order to delete files before directories

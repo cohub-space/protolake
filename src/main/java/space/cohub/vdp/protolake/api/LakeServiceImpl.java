@@ -80,6 +80,11 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             responseObserver.onNext(lake);
             responseObserver.onCompleted();
 
+        } catch (LakeInitializer.CreationConflict e) {
+            responseObserver.onError(Status.FAILED_PRECONDITION.withDescription(e.getMessage()
+                    + " While the lake is registered, DeleteLake with delete_filesystem=true can remove its whole folder."
+                    + " After a deletion that kept files, clear the named entries on disk and call CreateLake again.")
+                    .withCause(e).asRuntimeException());
         } catch (Exception e) {
             LOG.errorf(e, "Failed to create lake: %s", request.getLake().getName());
             responseObserver.onError(

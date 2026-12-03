@@ -12,12 +12,13 @@ For deeper architecture and design rationale see the
 
 ## Quick start
 
-Prereqs: Docker, git.
+Start with Docker and Git installed. The image needs write access to
+the mounted lake folder and access to the dependency registries.
 
 ```bash
-# 1. Initialize a new lake (docker-direct, since `protolakew` doesn't exist yet).
+# 1. Initialize the lake using Docker.
 mkdir my-lake && cd my-lake
-docker run --rm -v "$(pwd):/proto-lake" \
+docker run --rm -v "$(pwd):/proto-lake/my-lake" \
   -e PROTO_LAKE_BASE_PATH=/proto-lake \
   ghcr.io/cohub-space/protolake:latest \
   init --name my-lake \
@@ -25,24 +26,25 @@ docker run --rm -v "$(pwd):/proto-lake" \
        --python-package-prefix example_proto \
        --js-package-scope @example
 
-# 2. Create a bundle inside the lake.
-./protolakew create-bundle --name my-service \
+# 2. Create a bundle with the wrapper that init wrote here.
+./protolakew create-bundle --name my_service \
   --java-artifact-id my-service-proto \
   --python-package-name example_my_service_proto \
   --js-package-name @example/my-service-proto
 
-# 3. Add your protos under my-service/v1/, then build.
+# 3. Add your protos alongside my_service/example.proto, then build.
 ./protolakew build
 
-# 4. Install to local registries (~/.m2, ~/.cache/pip, npm link).
-./protolakew publish
+# 4. Make the host Maven store available to the wrapper, then publish locally.
+mkdir -p "$HOME/.m2"
+NPM_PUBLISH_MODE=file ./protolakew publish
 ```
 
-After step 4, the published artifacts are usable by local builds:
+Step 4 publishes the artifacts to these local stores.
+
 - Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>/`
-- Python: `~/.cache/pip/simple/example_my_service_proto/`
-- JavaScript/TypeScript: `~/.proto-lake/npm-packages/` (or `npm link`ed
-  if you passed `--js-target <project>`)
+- Python: `~/.cache/pip/simple/example-my-service-proto/`
+- JavaScript/TypeScript: `~/.proto-lake/npm-packages/`
 
 ## Daily commands
 
@@ -63,13 +65,18 @@ with the right mounts and env. Common commands:
 Add `--pull always` for CI to ensure the latest image; `--js-target
 <path>` (repeatable) to npm-workspace-install into a frontend project.
 
-When initializing an existing Git worktree, finish other staging or commit
-operations in that checkout first. A linked checkout uses its own index and
-the configured ProtoLake identity for the initialization commit. Its other
-worktrees can continue working. A rejected commit restores the lake files
-and index. Git hooks run normally. Changes a hook makes outside the lake
-remain the hook's responsibility. Git may retain unreachable objects for
-its usual garbage collection.
+Run `init` with an empty lake folder, or bring your proto sources and
+`buf.yaml`. Init keeps that configuration and writes the first lock. Before
+writing, it refuses the folder if an entry it would write already exists,
+including `.git`, and lists the conflicts.
+Move the named entries aside and create again, or copy your sources and
+`buf.yaml`, if present, into an empty lake folder and create there.
+
+An interrupted init can leave some of those entries. So can an API
+`DeleteLake` that kept the files. Once the lake has been deleted, move the
+named entries aside on disk before calling `CreateLake` again. To remove
+the whole folder through the API, set `delete_filesystem=true` while the
+lake is still registered.
 
 **The locks.** Run `./protolakew pin` from the lake root to refresh
 `buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
