@@ -18,11 +18,13 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 /** Offline contract for the buf release installed in the image. */
 class ValidationRunnerRealBufLockTest {
@@ -45,7 +47,9 @@ class ValidationRunnerRealBufLockTest {
         var binary = Arrays.stream(System.getenv().getOrDefault("PATH", "").split(File.pathSeparator))
                 .map(dir -> Path.of(dir, "buf").toAbsolutePath())
                 .filter(path -> Files.isRegularFile(path) && Files.isExecutable(path)).findFirst();
-        assumeTrue(binary.isPresent(), "requires buf 1.72.0, no buf on PATH");
+        if (binary.isEmpty()) {
+            skipBuf("no buf on PATH");
+        }
 
         calls = tmp.resolve("commands");
         Path wrapper = tmp.resolve("isolated-buf");
@@ -78,7 +82,10 @@ class ValidationRunnerRealBufLockTest {
             check.destroyForcibly();
         }
         String version = Files.readString(versionOutput).strip();
-        assumeTrue("1.72.0".equals(version), "requires buf 1.72.0, found " + version + " at " + binary.get());
+        if (!"1.72.0".equals(version)) {
+            skipBuf("found " + version + " at " + binary.get());
+        }
+        assertThat(version).isEqualTo("1.72.0");
         System.out.println("Testing buf " + version + " at " + binary.get());
         assertThat(Files.readAllLines(calls)).containsExactly("--version");
 
@@ -89,6 +96,12 @@ class ValidationRunnerRealBufLockTest {
                 + "\nmessage Thing {\n  string label = 1;\n}\n");
         runner = BufLocks.runner(tmp, buf, new GitCommand());
         runner.gitCommand.init(lake);
+    }
+
+    private static void skipBuf(String reason) {
+        String message = "Skipping ValidationRunnerRealBufLockTest: requires buf 1.72.0, " + reason;
+        System.out.println(message);
+        abort(message);
     }
 
     private static String quote(Path path) {
@@ -206,6 +219,55 @@ class ValidationRunnerRealBufLockTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void baselineLockFailureClearsWhenTheCorrectedCommitBecomesTheParent(boolean baselineNeedsOverlay) throws IOException {
+        String baseline = commitBaselineAndCorrection(baselineNeedsOverlay);
+        byte[] before = Files.readAllBytes(lock);
+        assertBaselineFailure(baseline, "For HEAD~1, make a new commit after the corrected lock is committed.", before);
+
+        Files.writeString(lake.resolve("README.md"), "A clean baseline.\n");
+        runner.gitCommand.add(lake, "README.md");
+        runner.gitCommand.commit(lake, "Document the lake");
+        assertCleanComparison(before);
+    }
+
+    @Test
+    void baselineLockFailureClearsAfterTheFixLandsAndTheBranchRebases() throws Exception {
+        GitCommand git = runner.gitCommand;
+        String baseline = commitBaselineAndCorrection(false);
+        String corrected = git.getCurrentCommit(lake);
+        runGit("update-ref", "refs/remotes/origin/main", baseline);
+
+        git.checkout(lake, baseline);
+        git.createBranch(lake, "topic-" + baseline);
+        runGit("cherry-pick", "--no-commit", corrected);
+        Files.writeString(lake.resolve("README.md"), "Keep this branch change.\n");
+        git.addAll(lake);
+        git.commit(lake, "Carry the correction and document the lake");
+        byte[] before = Files.readAllBytes(lock);
+        assertBaselineFailure(baseline, "The change that corrects the lock still fails this check against the old"
+                + " merge base until it lands on origin/main. Once origin/main contains the corrected lock,"
+                + " run git rebase origin/main.", before);
+
+        runGit("update-ref", "refs/remotes/origin/main", corrected);
+        assertThat(git.mergeBase(lake, "origin/main")).contains(baseline);
+        runGit("rebase", "origin/main");
+        assertThat(git.mergeBase(lake, "origin/main")).contains(corrected);
+        assertThat(Files.readString(lake.resolve("README.md"))).isEqualTo("Keep this branch change.\n");
+        assertCleanComparison(before);
+    }
+
+    private void runGit(String... args) throws Exception {
+        var command = new ArrayList<>(List.of("git"));
+        command.addAll(List.of(args));
+        Process process = new ProcessBuilder(command).directory(lake.toFile()).inheritIO().start();
+        try {
+            assertThat(process.waitFor(60, TimeUnit.SECONDS)).as("completed %s", command).isTrue();
+            assertThat(process.exitValue()).as("%s", command).isZero();
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    private String commitBaselineAndCorrection(boolean baselineNeedsOverlay) throws IOException {
         GitCommand git = runner.gitCommand;
         git.config(lake, "user.name", "Fixture");
         git.config(lake, "user.email", "fixture@example.invalid");
@@ -226,21 +288,21 @@ class ValidationRunnerRealBufLockTest {
         git.commit(lake, "Declare an unused dependency");
         String baseline = git.getCurrentCommit(lake);
         Files.writeString(lake.resolve("buf.yaml"), "version: v1\n");
+        Files.writeString(lock, "version: v1\ndeps: []\n");
         Files.writeString(proto, original);
         git.addAll(lake);
         git.commit(lake, "Remove the unused dependency");
-        byte[] before = Files.readAllBytes(lock);
+        return baseline;
+    }
 
+    private void assertBaselineFailure(String baseline, String remedy, byte[] before) throws IOException {
         assertFailure(validate(), "buf breaking failed with exit code 1: " + missing(DEP)
-                + "\nThe lock failure is in baseline commit " + baseline
-                + ". For HEAD~1, make a new commit after the corrected lock is committed."
-                + " For the merge base with origin/main, fix the lock on main and rebase onto it.");
+                + "\nThe lock failure is in baseline commit " + baseline + ". " + remedy);
         assertThat(Files.readAllLines(calls)).containsExactly("--version", "build", "lint", "breaking");
         assertThat(Files.readAllBytes(lock)).isEqualTo(before);
+    }
 
-        Files.writeString(lake.resolve("README.md"), "A clean baseline.\n");
-        git.add(lake, "README.md");
-        git.commit(lake, "Document the lake");
+    private void assertCleanComparison(byte[] before) throws IOException {
         assertThat(validate().isSuccess()).isTrue();
         assertThat(Files.readAllLines(calls)).endsWith("build", "lint", "breaking", "format");
         assertThat(Files.readAllBytes(lock)).isEqualTo(before);

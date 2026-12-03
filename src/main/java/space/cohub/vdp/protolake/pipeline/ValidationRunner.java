@@ -219,7 +219,7 @@ public class ValidationRunner {
         return bufOutput(command, result, null);
     }
 
-    private static List<String> bufOutput(String command, BufResult result, String baseline) throws BufFailure {
+    private static List<String> bufOutput(String command, BufResult result, BreakingBaseline baseline) throws BufFailure {
         int exit = result.exitCode();
         if (exit == 0) {
             return command.equals("build") ? List.of() : result.stdout();
@@ -247,9 +247,12 @@ public class ValidationRunner {
             if (baseline == null) {
                 message += "\n" + PIN_ADVICE;
             } else {
-                message += "\nThe lock failure is in baseline commit " + baseline
-                        + ". For HEAD~1, make a new commit after the corrected lock is committed."
-                        + " For the merge base with origin/main, fix the lock on main and rebase onto it.";
+                message += "\nThe lock failure is in baseline commit " + baseline.sha() + ". ";
+                message += baseline.mergeBase()
+                        ? "The change that corrects the lock still fails this check against the old merge base"
+                                + " until it lands on origin/main. Once origin/main contains the corrected lock,"
+                                + " run git rebase origin/main."
+                        : "For HEAD~1, make a new commit after the corrected lock is committed.";
             }
         }
         throw new BufFailure(".", message);
@@ -311,8 +314,8 @@ public class ValidationRunner {
     private List<ValidationError> runBufBreaking(Path directory, List<String> logs) throws IOException {
         List<ValidationError> errors = new ArrayList<>();
 
-        java.util.Optional<String> baseline = breakingBaseSha(directory);
-        if (baseline.isEmpty()) {
+        var selected = breakingBaseline(directory);
+        if (selected.isEmpty()) {
             LOG.warn(NO_BASELINE_MESSAGE);
             logs.add(NO_BASELINE_MESSAGE);
             errors.add(ValidationError.newBuilder()
@@ -322,19 +325,20 @@ public class ValidationRunner {
                 .build());
             return errors;
         }
+        BreakingBaseline baseline = selected.get();
         List<String> breakingOutput;
         java.util.Optional<ProvidedProtoOverlay.BreakingInputs> provided = ProvidedProtoOverlay.breakingInputs(
-            directory, gitCommand, baseline.get(), cohubApiModule.path(), CohubApiModule.IMPORT_PATHS);
+            directory, gitCommand, baseline.sha(), cohubApiModule.path(), CohubApiModule.IMPORT_PATHS);
         if (provided.isEmpty()) {
-            breakingOutput = bufOutput("breaking", bufCommand.breaking(directory, gitRefInput(baseline.get())),
-                    baseline.get());
+            breakingOutput = bufOutput("breaking", bufCommand.breaking(directory, gitRefInput(baseline.sha())),
+                    baseline);
         } else {
             ProvidedProtoOverlay.BreakingInputs inputs = provided.get();
             try {
-                logs.add("buf breaking compares against " + baseline.get() + ", both sides holding "
+                logs.add("buf breaking compares against " + baseline.sha() + ", both sides holding "
                     + String.join(", ", inputs.providedPaths()) + " (the baseline the protolake image's copy)");
                 breakingOutput = bufOutput("breaking", bufCommand.breaking(inputs.input(), inputs.against().toString()),
-                        baseline.get());
+                        baseline);
             } finally {
                 closeQuietly(inputs);
             }
@@ -367,13 +371,13 @@ public class ValidationRunner {
      * (a depth-1 clone) has no baseline, and the caller reports that as a
      * WARNING rather than a clean check.
      */
-    java.util.Optional<String> breakingBaseSha(Path directory) {
-        java.util.Optional<String> base = gitCommand.mergeBase(directory, BREAKING_BASE_REF);
-        if (base.isEmpty()) {
-            base = gitCommand.revParse(directory, "HEAD~1");
-        }
-        return base;
+    java.util.Optional<BreakingBaseline> breakingBaseline(Path directory) {
+        return gitCommand.mergeBase(directory, BREAKING_BASE_REF)
+                .map(sha -> new BreakingBaseline(sha, true))
+                .or(() -> gitCommand.revParse(directory, "HEAD~1").map(sha -> new BreakingBaseline(sha, false)));
     }
+
+    record BreakingBaseline(String sha, boolean mergeBase) {}
 
     /** Deletes a temporary copy of the lake; a failure is logged, never fails the validation or the update. */
     static void closeQuietly(AutoCloseable copy) {
