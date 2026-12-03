@@ -1,6 +1,8 @@
 package space.cohub.vdp.protolake.cli;
 
 import org.junit.jupiter.api.Test;
+import space.cohub.vdp.protolake.model.ValidationError;
+import space.cohub.vdp.protolake.model.ValidationErrors;
 
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -37,6 +39,32 @@ class ConsoleLineTest {
 
         assertThat(writes).containsExactly(
                 "  api_demo/v1/things.proto:5:1: " + MESSAGE + System.lineSeparator());
+    }
+
+    @Test
+    void printFindings_printsOnlyKnownPartsOfEachPosition() {
+        ValidationErrors findings = ValidationErrors.newBuilder()
+                .addError(ValidationError.newBuilder().setFile("buf.lock")
+                        .setMessage("Missing dependency pin").build())
+                .addError(ValidationError.newBuilder().setFile(".").setMessage("buf command failed").build())
+                .addError(ValidationError.newBuilder().setType(ValidationError.Type.SYNTAX)
+                        .setMessage("api.proto:2:1: Unexpected token").build())
+                .addError(ValidationError.newBuilder().setFile("api.proto").setLine(7)
+                        .setMessage("Missing import").build())
+                .addError(ValidationError.newBuilder().setFile("api.proto").setLine(12).setColumn(4)
+                        .setMessage("Invalid field").build())
+                .build();
+        List<String> writes = new ArrayList<>();
+
+        ConsoleLine.printFindings(consoleStream(writes), findings);
+
+        String newline = System.lineSeparator();
+        assertThat(writes).containsExactly(
+                "  buf.lock: Missing dependency pin" + newline,
+                "  buf command failed" + newline,
+                "  api.proto:2:1: Unexpected token" + newline,
+                "  api.proto:7: Missing import" + newline,
+                "  api.proto:12:4: Invalid field" + newline);
     }
 
     @Test

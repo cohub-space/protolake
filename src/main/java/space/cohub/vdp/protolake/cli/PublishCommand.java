@@ -92,10 +92,7 @@ public class PublishCommand implements Runnable {
             }
         } catch (BuildOrchestrator.BuildException e) {
             System.err.println("[protolake] Publish failed: " + e.getMessage());
-            for (var error : e.getErrors().getErrors()) {
-                ConsoleLine.print(System.err, "  %s:%d:%d: %s",
-                        error.getFile(), error.getLine(), error.getColumn(), error.getMessage());
-            }
+            ConsoleLine.printFindings(System.err, e.getErrors());
             throw new CommandLine.ExecutionException(
                     new CommandLine(this), "Publish failed", e);
         } catch (CommandLine.ExecutionException e) {
