@@ -21,9 +21,14 @@ and answered in the control, and no attempt from the read profile as rendered. P
 ProtoLake's report, once for each invocation it started itself that can build, naming only
 the forwarded variables; the selection line. A request the recorder counted outside those
 checks fails the run: one tagged for an invocation the shim did not record, a tagged one no
-pass's read returned, one with no tag in a pass's read. Every captured file (arguments,
-build events, logs, the recorder's counts) is searched for the token values, which are
-random per run and never written down.
+pass's read returned, one with no tag in a pass's read. Markers are random per run and planted only for the variables a pass forwards.
+For Bazel 8.5.1 build and run, the driver checks the raw build events and keeps no build
+event file once a pass ends. It searches for marker bytes and standard base64 in the
+events and other captures. Other encodings are outside the search. In the three echo
+locations described in set_aside_echo, an exact forwarded assignment is allowed, including
+ProtoLake's MAVEN_PASSWORD copy of REGISTRY_TOKEN for publishing. The record names matches
+and counts the echo entries and events. Matches in retained captures are redacted. Delete
+the run's out folder if the driver is killed while a pass is staged under out/work.
 
 Needs on the machine: Docker (with network access for the image's Bazel module, toolchain,
 npm and git fetches; the warm-up pass fills a repository cache the later passes reuse),
@@ -34,15 +39,21 @@ Exit: 0 the whole case passed; 1 a check failed; 2 a setup step failed; 3 partia
 """
 
 import argparse
+import base64
+import errno
 import json
 import os
 import pathlib
 import re
 import secrets
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
+from contextlib import contextmanager
+from functools import lru_cache
 
 HERE = pathlib.Path(__file__).resolve().parent
 NAMES = ("REGISTRY_TOKEN", "NPM_REGISTRY_TOKEN")
@@ -147,9 +158,15 @@ def kind_of(argv):
 
 def read_invocations(pass_dir):
     found = []
-    for argv_file in pass_dir.glob("inv-*.argv"):
-        seq = int(argv_file.name.split("-")[1].split(".")[0])
-        argv = argv_file.read_text(errors="replace").splitlines()
+    for argv_file in pass_dir.iterdir():
+        if not (argv_file.name.startswith("inv-") and argv_file.name.endswith(".argv")):
+            continue
+        match = re.fullmatch(r"inv-([1-9][0-9]*)\.argv", argv_file.name)
+        if not match:
+            raise ValueError("invalid shim argv filename")
+        seq = int(match[1])
+        with argv_file.open(encoding="utf-8", newline="\n") as stream:
+            argv = [word.rstrip("\n") for word in stream]
         command, at = command_at(argv)
         ordinal_file = pass_dir / ("inv-%d.ordinal" % seq)
         via_file = pass_dir / ("inv-%d.via" % seq)
@@ -178,6 +195,259 @@ def option_value(value, combined, name):
     return "true" if combined == "--" + name else None
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("repeated JSON key")
+        result[key] = value
+    return result
+
+
+def invalid_constant(_):
+    raise ValueError("non-JSON number")
+
+
+def field(obj, key, kind):
+    if not isinstance(obj.get(key), kind):
+        raise ValueError("invalid " + key)
+    return obj[key]
+
+
+@lru_cache(maxsize=8)
+def marker_pattern(marker):
+    """Literal bytes and the standard base64 characters encoding those same bits.
+    Adjacent bytes can share the first or last sextet. Constrain just the marker's bits.
+    """
+    value = marker.encode()
+    forms = [re.escape(value)]
+    alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    bits = "".join(format(byte, "08b") for byte in value)
+    for leading in (0, 2, 4):  # offsets of zero, one and two bytes in a base64 triple
+        padded = "?" * leading + bits
+        padded += "?" * (-len(padded) % 6)
+        chunks = []
+        for at in range(0, len(padded), 6):
+            sextet = padded[at:at + 6]
+            low = int(sextet.replace("?", "0"), 2)
+            high = int(sextet.replace("?", "1"), 2)
+            if low == high:
+                chunks.append(re.escape(alphabet[low:low + 1]))
+            else:
+                fixed_bits = 63 ^ (low ^ high)
+                chars = bytes(alphabet[i] for i in range(64) if i & fixed_bits == low)
+                chunks.append(b"[" + re.escape(chars) + b"]")
+        forms.append(b"".join(chunks))
+    return re.compile(b"|".join(forms))
+
+
+def marker_names(data, markers):
+    return [name for name, marker in markers.items() if marker_pattern(marker).search(data)]
+
+
+# ASCII JSON escapes that can split a marker or a standard base64 word in a capture.
+JSON_ESCAPE = re.compile(rb'\\(?:u([0-9a-fA-F]{4})|(.))')
+
+
+def decoded_escapes(data):
+    def decode(match):
+        if match[1]:
+            code = int(match[1], 16)
+            return bytes([code]) if code < 128 else match[0]
+        return {b"/": b"/", b"\\": b"\\", b'"': b'"'}.get(match[2], match[0])
+    return JSON_ESCAPE.sub(decode, data) if b"\\" in data else data
+
+
+def set_aside_echo(event, command, markers, forwarded, counts):
+    """The three locations observed on Bazel 8.5.1. Both build and run wrote client_env
+    command options on the original and canonical lines. Build also wrote unstructured
+    --client_env= words. Run wrote ["REDACTED"] there and base64 execRequest environment
+    entries. Only the checked assignments are set aside for this line's in-memory search.
+    """
+    event_id = field(event, "id", dict)
+
+    def assignment(variable, assigned):
+        if not variable or b"=" in variable:
+            raise ValueError("invalid client_env assignment")
+        # BazelBuildRunner supplies MAVEN_PASSWORD from REGISTRY_TOKEN to publish.
+        source = b"REGISTRY_TOKEN" if variable == b"MAVEN_PASSWORD" else variable
+        for name in marker_names(variable + b"=" + assigned, markers):
+            if name not in forwarded or source != name.encode() or assigned != markers[name].encode():
+                raise ValueError("unexpected " + name + " in client_env")
+
+    def text_assignment(value):
+        variable, sep, assigned = value.partition("=")
+        if not sep:
+            raise ValueError("invalid client_env assignment")
+        assignment(variable.encode(), assigned.encode())
+
+    def words(obj, key):
+        items = field(obj, key, list)
+        if not all(isinstance(word, str) for word in items):
+            raise ValueError("invalid word in " + key)
+        return items
+
+    def client_env_word(word):
+        if not word.startswith("--client_env="):
+            return False
+        text_assignment(word[len("--client_env="):])
+        return True
+
+    if "execRequest" in event or "execRequest" in event_id:
+        if command != "run" or event_id != {"execRequest": {}}:
+            raise ValueError("unclassified execRequest")
+        request = field(event, "execRequest", dict)
+        keys = {"argv", "environmentVariable", "environmentVariableToClear", "shouldExec", "workingDirectory"}
+        if request.keys() != keys:
+            raise ValueError("unclassified execRequest keys")
+        words(request, "argv")
+        words(request, "environmentVariableToClear")
+        field(request, "workingDirectory", str)
+        field(request, "shouldExec", bool)
+        seen = set()
+        for entry in field(request, "environmentVariable", list):
+            if not isinstance(entry, dict) or entry.keys() != {"name", "value"}:
+                raise ValueError("unclassified execRequest environment entry")
+            decoded = []
+            for key in ("name", "value"):
+                encoded = field(entry, key, str)
+                try:
+                    data = base64.b64decode(encoded, validate=True)
+                except ValueError:
+                    raise ValueError("invalid execRequest base64 " + key) from None
+                if base64.b64encode(data).decode() != encoded:
+                    raise ValueError("noncanonical execRequest base64 " + key)
+                decoded.append(data)
+            variable, assigned = decoded
+            if variable in seen:
+                raise ValueError("repeated execRequest environment name")
+            seen.add(variable)
+            assignment(variable, assigned)
+        counts["environmentVariable"] += len(seen)
+        counts["execRequest"] += 1
+        request["environmentVariable"] = []
+    if command not in ("build", "run"):
+        return
+    if "unstructuredCommandLine" in event:
+        if event_id != {"unstructuredCommandLine": {}}:
+            raise ValueError("invalid unstructuredCommandLine id")
+        line = field(event, "unstructuredCommandLine", dict)
+        args = words(line, "args")
+        if command == "build":
+            line["args"] = [word for word in args if not client_env_word(word)]
+            counts["args"] += len(args) - len(line["args"])
+    if "structuredCommandLine" not in event:
+        return
+    line = field(event, "structuredCommandLine", dict)
+    label = field(field(event_id, "structuredCommandLine", dict), "commandLineLabel", str)
+    if label not in ("original", "canonical"):
+        return
+    if (event_id != {"structuredCommandLine": {"commandLineLabel": label}}
+            or field(line, "commandLineLabel", str) != label):
+        raise ValueError("inconsistent commandLineLabel")
+    for section in field(line, "sections", list):
+        if not isinstance(section, dict):
+            raise ValueError("invalid command line section")
+        if "chunkList" in section:
+            chunks = field(section, "chunkList", dict)
+            if chunks:  # an empty repeated field may be omitted
+                words(chunks, "chunk")
+        if "optionList" not in section:
+            continue
+        options = field(section, "optionList", dict)
+        if not options:
+            continue
+        kept = []
+        for option in field(options, "option", list):
+            if not isinstance(option, dict):
+                raise ValueError("invalid command line option")
+            if "optionName" not in option or field(option, "optionName", str) != "client_env":
+                kept.append(option)
+                continue
+            if section.get("sectionLabel") != "command options":
+                raise ValueError("unclassified client_env carrier")
+            value = field(option, "optionValue", str)
+            text_assignment(value)
+            if "combinedForm" in option and option["combinedForm"] != "--client_env=" + value:
+                raise ValueError("inconsistent client_env combinedForm")
+            # Only the assignment carries the echo. Inspect the rest of the entry
+            # before dropping it, including Bazel's option tags.
+            metadata = {k: v for k, v in option.items() if k not in ("optionName", "optionValue", "combinedForm")}
+            for name in marker_names(json.dumps(metadata).encode(), markers):
+                raise ValueError("client_env option metadata holds " + name + "'s value")
+            if metadata.keys() - {"effectTags", "metadataTags"}:
+                raise ValueError("unknown client_env option field")
+            for key in metadata:
+                if not all(isinstance(tag, str) for tag in field(metadata, key, list)):
+                    raise ValueError("invalid client_env option tag")
+            counts["option"] += 1
+        options["option"] = kept
+
+
+def inspect_bep(path, command, markers, forwarded):
+    counts = dict(option=0, args=0, execRequest=0, environmentVariable=0)
+    failures = []
+    number = 0
+    with path.open("rb") as raw:
+        for number, line in enumerate(raw, 1):
+            kind = "unclassified event"
+            data = line
+            try:
+                event = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+                if not isinstance(event, dict):
+                    raise ValueError("invalid event")
+                event_id = field(event, "id", dict)
+                event_key = next(iter(event_id), "")
+                if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*", event_key):
+                    kind = event_key
+                data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                # A JSON escape can consume bytes that the raw search matched.
+                if b"\\" in line:
+                    literal = re.sub(rb"\\(?:u[0-9a-fA-F]{4}|.)", b"\0", line)
+                    for name, marker in markers.items():
+                        pattern = marker_pattern(marker)
+                        if len(pattern.findall(line)) != len(pattern.findall(literal)):
+                            raise ValueError(name + "'s value overlaps a JSON escape")
+                set_aside_echo(event, command, markers, forwarded, counts)
+                data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if b'"optionName":"client_env"' in data or b'"--client_env=' in data:
+                    raise ValueError("unclassified client_env carrier")
+            except (UnicodeError, json.JSONDecodeError, RecursionError):
+                data = line + b"\n" + decoded_escapes(line)
+                failures.append("line %d (%s): unreadable build event" % (number, kind))
+            except ValueError as error:
+                data += b"\n" + line + b"\n" + decoded_escapes(line)
+                failures.append("line %d (%s): %s" % (number, kind, error))
+            for name in marker_names(data, markers):
+                failures.append("line %d (%s) holds %s's value" % (number, kind, name))
+    if not number:
+        failures.append("empty build event file")
+    return counts, failures
+
+
+def capture_files(directory, on_error=None):
+    try:
+        paths = list(directory.iterdir())
+    except OSError as error:
+        if on_error is None:
+            raise
+        on_error(error)
+        return
+    for path in paths:
+        try:
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                yield path
+            elif stat.S_ISDIR(mode):
+                yield from capture_files(path, on_error)
+            else:
+                raise OSError(errno.EINVAL, "capture is not a regular file", str(path))
+        except OSError as error:
+            if on_error is None:
+                raise
+            on_error(error)
+
+
 def read_bep(path):
     """The canonical command line's last remote_cache and remote_upload_local_results, and the runner counts."""
     result = {"present": path.exists(), "remote_cache": None, "upload": None, "hits": None, "local": None}
@@ -185,11 +455,8 @@ def read_bep(path):
         return result
     canonical = False
     metrics = False
-    for line in path.read_text(errors="replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
+    for line in path.read_bytes().splitlines():
+        event = json.loads(line)
         event_id = event.get("id", {})
         command_line = event_id.get("structuredCommandLine")
         if command_line is not None and command_line.get("commandLineLabel") == "canonical":
@@ -295,7 +562,11 @@ def check_pass(spec, pass_dir, exit_code, counts, log_lines):
         elif last >= 0:
             fail("%s passes %s with no token forwarded" % (label, NO_UPLOAD))
 
-        bep = read_bep(inv["bep"])
+        try:
+            bep = read_bep(inv["bep"])
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            fail("coverage: %s has unreadable cache evidence" % label)
+            bep = dict(present=False, remote_cache=None, upload=None, hits=None, local=None)
         if not bep["present"] or not bep.get("canonical") or not bep.get("metrics"):
             fail("coverage: %s has no build events with a canonical command line and metrics" % label)
         if bep["remote_cache"] != address:
@@ -397,6 +668,9 @@ class Run:
         self.repo_volume = args.repo_cache_volume or "rf6-repo-" + self.run_id
         self.recorder = "rf6-%s-recorder" % self.run_id
         self.tls = self.out / "work" / "tls"
+        self.echo_counts = {}
+        self.capture_failures = []
+        self.bep_files = 0
         self.created = []  # (kind, exact name), removed at the end
 
     def docker_env(self, forwarded=()):
@@ -497,10 +771,75 @@ class Run:
                           "http://127.0.0.1:8080/__rf6/counts?pass=" + pass_id])
         return json.loads(done.stdout.decode())["counts"]
 
+    @contextmanager
+    def pass_folder(self, pid):
+        temporary = tempfile.TemporaryDirectory(dir=self.out / "work", prefix=pid + "-")
+        try:
+            yield pathlib.Path(temporary.name)
+        finally:
+            try:
+                temporary.cleanup()
+            except OSError:
+                self.capture_failures.append("could not clean work/" + pathlib.Path(temporary.name).name
+                                             + "; delete the run's out folder")
+
+    @contextmanager
     def run_pass(self, spec):
-        pass_dir = self.out / "passes" / spec["id"]
-        pass_dir.mkdir(parents=True)
-        os.chmod(pass_dir, 0o777)
+        pid = spec["id"]
+        kept = self.out / "passes" / pid
+        counts_by_file = self.echo_counts[pid] = {}
+        with self.pass_folder(pid) as tmp:
+            raw = tmp / "captures"
+            raw.mkdir()
+            os.chmod(raw, 0o777)
+            requested = {}
+            kept.mkdir()
+            try:
+                code = self.invoke_pass(spec, raw)
+                # Refuse special files before any cache check follows a path in staging.
+                for _ in capture_files(raw):
+                    pass
+                invocations = read_invocations(raw)
+                requested = {i["bep"]: i["command"] for i in invocations if i["command"] in BUILD_COMMANDS
+                             and i["via"] in ("protolake", "path") and (i["ordinal"] or 0) > 0}
+                yield raw, code, (raw / "protolake.log").read_text(errors="replace").splitlines()
+            except (OSError, ValueError) as error:
+                raise SetupError("could not read the shim captures for " + pid) from error
+            finally:
+                def listing_failure(error):
+                    self.capture_failures.append("passes/%s: could not enumerate shim captures" % pid)
+
+                files = list(capture_files(raw, listing_failure))
+                for missing in sorted(requested.keys() - set(files)):
+                    self.capture_failures.append("passes/%s/%s: missing requested build event file"
+                                                 % (pid, missing.name))
+                for path in files:
+                    relative = path.relative_to(raw)
+                    location = "passes/%s/%s" % (pid, relative)
+                    if not path.name.endswith(".bep.json"):
+                        target = kept / relative
+                        try:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            path.rename(target)
+                        except OSError:
+                            self.capture_failures.append(location + ": could not keep capture")
+                        continue
+                    self.bep_files += 1
+                    try:
+                        counts, errors = inspect_bep(path, requested.get(path), self.markers, STATES[spec["state"]])
+                        if errors:
+                            self.capture_failures.append(location + ": " + "; ".join(errors))
+                        if path in requested:
+                            counts_by_file[path.name] = counts
+                    except OSError:
+                        self.capture_failures.append(location + ": could not read build event file")
+                    finally:
+                        try:
+                            path.unlink()
+                        except OSError:
+                            self.capture_failures.append(location + ": could not delete build event file")
+
+    def invoke_pass(self, spec, pass_dir):
         name = "rf6-%s-%s" % (self.run_id, spec["id"])
         forwarded = STATES[spec["state"]]
         args = ["run", "--rm", "--name", name, "--network", spec["network"], "-u", "0", "--entrypoint", "python3"]
@@ -523,7 +862,7 @@ class Run:
             except subprocess.TimeoutExpired:
                 self.call(["rm", "-f", name], check=False)
                 exit_code = 124
-        return pass_dir, exit_code, log.read_text(errors="replace").splitlines()
+        return exit_code
 
     def cleanup(self):
         for kind, name in reversed(self.created):
@@ -540,17 +879,39 @@ class Run:
             key.unlink()
 
     def search_markers(self):
-        values = [v.encode() for v in self.markers.values()]
-        matches = []
-        searched = 0
-        for path in sorted(self.out.rglob("*")):
-            if not path.is_file():
+        matches = list(self.capture_failures)
+        searched = self.bep_files
+
+        def listing_failure(error):
+            directory = pathlib.Path(error.filename or self.out).relative_to(self.out)
+            matches.append("could not enumerate capture files at %s" % directory)
+
+        for path in capture_files(self.out, listing_failure):
+            relative = path.relative_to(self.out)
+            if path.name.endswith(".bep.json"):
+                matches.append("could not discard build event file at %s" % relative)
                 continue
             searched += 1
-            data = path.read_bytes()
-            for name, value in zip(self.markers, values):
-                if value in data:
-                    matches.append("%s holds %s's value" % (path.relative_to(self.out), name))
+            try:
+                data = path.read_bytes()
+                cleaned = []
+                for number, line in enumerate(data.split(b"\n"), 1):
+                    decoded = decoded_escapes(line)
+                    names = set(marker_names(line, self.markers))
+                    if decoded != line:
+                        names.update(marker_names(decoded, self.markers))
+                    for name in sorted(names):
+                        matches.append("%s line %d (capture) holds %s's value" % (relative, number, name))
+                        line = marker_pattern(self.markers[name]).sub(b"<redacted>", line)
+                    if names and marker_names(decoded_escapes(line), self.markers):
+                        line = b"<redacted>"  # the original spelling splits the match across JSON escapes
+                    cleaned.append(line)
+                clean = b"\n".join(cleaned)
+                if clean != data:
+                    path.unlink()
+                    path.write_bytes(clean)
+            except OSError:
+                matches.append("could not read or redact %s" % relative)
         return searched, matches
 
 
@@ -613,23 +974,26 @@ def main():
             if spec["network"] is None:
                 spec["network"] = run.network
             print("rf6: %s %s %s %s" % (spec["id"], spec["role"], spec["selection"], spec["state"]), flush=True)
-            pass_dir, code, log_lines = run.run_pass(spec)
-            if spec["role"] == "warmup":
-                if code != 0:
-                    raise SetupError("the warm-up pass failed (passes/p00/protolake.log)")
-                record["passes"].append({"id": spec["id"], "role": "warmup", "exit_code": code})
-                continue
-            counts = run.counts(spec["id"])
-            read.extend(counts)
-            (pass_dir / "recorder-counts.json").write_text(json.dumps(counts, indent=1, sort_keys=True))
-            unattributed = [r for r in counts if r["invocation"] == "-"]
-            entry, failures = check_pass(spec, pass_dir, code, counts, log_lines)
-            entry["unattributed_requests_so_far"] = total(unattributed)
-            record["passes"].append(entry)
-            record["failures"].extend(failures)
-            if spec["role"] == "seed" and failures:
-                raise SetupError("the seed pass failed, so no later pass can show a cached hit")
-            print("rf6:   %s" % ("ok" if not failures else "%d failure(s)" % len(failures)), flush=True)
+            with run.run_pass(spec) as (pass_dir, code, log_lines):
+                if spec["role"] == "warmup":
+                    if code != 0:
+                        raise SetupError("the warm-up pass failed (passes/p00/protolake.log)")
+                    record["passes"].append({"id": spec["id"], "role": "warmup", "exit_code": code})
+                    continue
+                counts = run.counts(spec["id"])
+                read.extend(counts)
+                counts_file = pass_dir / "recorder-counts.json"
+                if counts_file.exists():
+                    raise SetupError("the shim captures already contain recorder-counts.json for " + spec["id"])
+                counts_file.write_text(json.dumps(counts, indent=1, sort_keys=True))
+                unattributed = [r for r in counts if r["invocation"] == "-"]
+                entry, failures = check_pass(spec, pass_dir, code, counts, log_lines)
+                entry["unattributed_requests_so_far"] = total(unattributed)
+                record["passes"].append(entry)
+                record["failures"].extend(failures)
+                if spec["role"] == "seed" and failures:
+                    raise SetupError("the seed pass failed, so no later pass can show a cached hit")
+                print("rf6:   %s" % ("ok" if not failures else "%d failure(s)" % len(failures)), flush=True)
         unattributed_total = max([p.get("unattributed_requests_so_far", 0) for p in record["passes"]] or [0])
         if unattributed_total:
             record["failures"].append("coverage: %d cache request(s) carried no invocation header (or failed TLS)"
@@ -649,18 +1013,26 @@ def main():
     finally:
         run.cleanup()
         searched, matches = run.search_markers()
-        record["marker_search"] = {"files": searched, "matches": matches}
+        record["marker_search"] = {"files": searched, "matches": matches,
+                                   "echo_counts": run.echo_counts}
         record["failures"].extend("marker: " + m for m in matches)
         text = json.dumps(record, indent=1, sort_keys=True)
-        if any(v in text for v in run.markers.values()):
-            text = json.dumps({"case": record["case"], "run": run.run_id, "failures": ["the record held a marker"]})
+        record_hits = marker_names(text.encode(), run.markers)
+        if record_hits:
+            record["failures"].extend("record.json holds %s's value" % name for name in record_hits)
+            safe = json.dumps(record, indent=1, sort_keys=True).encode()
+            for name in record_hits:
+                safe = marker_pattern(run.markers[name]).sub(b"<redacted>", safe)
+            text = safe.decode()
+            record = json.loads(text)
             exit_code = exit_code or 1
         (out / "record.json").write_text(text + "\n")
 
     for failure in record["failures"]:
         print("rf6: FAIL " + failure, flush=True)
     if exit_code:
-        print("rf6: setup error: " + record.get("setup_error", ""), flush=True)
+        if "setup_error" in record:
+            print("rf6: setup error: " + record["setup_error"], flush=True)
         return exit_code
     if record["failures"]:
         return 1

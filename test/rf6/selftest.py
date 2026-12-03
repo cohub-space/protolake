@@ -12,7 +12,8 @@ network beyond one loopback socket.
       project selection's pass needs exactly its two complete selection lines (a missing,
       partial, old-form or extra line fails it), and a token-forwarding pass's write selection
       must log the read configuration; then the run's last read of the recorder, which fails a
-      tagged row no pass's read returned
+      tagged row no pass's read returned. The marker controls exercise the search and the
+      checks on raw build events before deletion. Run them alone with the markers part.
   python3 -I -B test/rf6/selftest.py shim
       bazel-shim.sh itself, under the two names container.py installs it as, in front of a
       stub for the real bazel: what it records of an invocation ProtoLake starts and of one a
@@ -22,6 +23,10 @@ Prints `RF6-SELFTEST-OK <part>` and exits 0 when every check holds, or prints ea
 check and exits 1. Rf6HarnessTest runs the three parts in the unit suite.
 """
 
+import base64
+import copy
+import errno
+import io
 import json
 import os
 import pathlib
@@ -31,6 +36,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack, redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I leaves the script's own folder off the path
@@ -175,7 +183,7 @@ def bep_events(upload, address):
         {"optionName": "remote_upload_local_results", "optionValue": "1" if upload else "0"}]}}
     return [
         {"id": {"structuredCommandLine": {"commandLineLabel": "canonical"}},
-         "structuredCommandLine": {"sections": [command_line]}},
+         "structuredCommandLine": {"commandLineLabel": "canonical", "sections": [command_line]}},
         {"id": {"buildMetrics": {}}, "buildMetrics": {"actionSummary": {"runnerCount": [
             {"name": "remote cache hit", "count": 2}, {"name": "linux-sandbox", "count": 1}]}}},
     ]
@@ -324,6 +332,404 @@ def checks_part(scratch):
           "a tag no pass read, or a count that grew after its pass was read, is not caught: %s"
           % run_case5.unread(read + late, read))
 
+    marker_controls(scratch)
+
+
+# --- the marker search across a pass and the kept run ----------------------------------------
+
+def marker_controls(scratch):
+    # The stand-in writes only these invented inputs. It never copies its process environment.
+    name = "REGISTRY_TOKEN"
+    marker = "fixture-registry-value"
+    other = "fixture-npm-value"
+    assignment = name + "=" + marker
+    alias = "MAVEN_PASSWORD=" + marker
+    word = "--client_env=" + assignment
+    normal = {"optionName": "remote_cache", "optionValue": "fixture-address"}
+    structured = "structuredCommandLine"
+    progress = {"id": {"progress": {}}, "progress": {"stdout": "ordinary output"}}
+
+    def b64(value):
+        return base64.b64encode(value.encode()).decode()
+
+    def exec_event(assignments):
+        entries = [dict(name=b64(key), value=b64(value)) for key, value in assignments]
+        return {"id": {"execRequest": {}}, "execRequest": {
+            "argv": [b64("fixture-publish")], "environmentVariable": entries,
+            "environmentVariableToClear": [b64("RF6_PASS")], "shouldExec": True,
+            "workingDirectory": b64("/fixture")}}
+
+    def has_marker(data):
+        # Independent of the driver. Whole sextets inside the invented marker are
+        # invariant at each byte offset, even when neighboring bytes share its ends.
+        for value in (marker.encode(), other.encode()):
+            if value in data:
+                return True
+            for offset in range(3):
+                encoded = base64.b64encode(bytes(offset) + value)
+                if encoded[(offset * 8 + 5) // 6:(offset + len(value)) * 8 // 6] in data:
+                    return True
+        return False
+
+    def command_lines(argv, assignments):
+        options = [{"optionName": "client_env", "optionValue": value, "combinedForm": "--client_env=" + value,
+                    "effectTags": ["CHANGES_INPUTS"], "metadataTags": ["HIDDEN"]} for value in assignments]
+        result = []
+        for label in ("canonical", "original"):
+            sections = [{"sectionLabel": "command options", "optionList": {"option": [normal] + options}},
+                        {"sectionLabel": "command", "chunkList": {"chunk": argv[:1]}}]
+            if argv[0] == "run":
+                sections.append({"sectionLabel": "residual", "chunkList": {"chunk": [argv[2]]}})
+            result.append({"id": {structured: {"commandLineLabel": label}},
+                           structured: {"commandLineLabel": label, "sections": sections}})
+        args = argv[:1] + ["--client_env=" + value for value in assignments] + argv[1:]
+        if argv[0] == "run":
+            args = ["REDACTED"]
+            result.append(exec_event([value.split("=", 1) for value in assignments]))
+        result.append({"id": {"unstructuredCommandLine": {}}, "unstructuredCommandLine": {"args": args}})
+        return result + [progress]
+
+    build = ["build", "//fixture"]
+    publish = OWN[-1]
+    events = command_lines(build, [assignment, "RF6_PASS=p02"])
+    canonical, original, unstructured = events[:3]
+    publish_events = command_lines(publish, [assignment, "RF6_PASS=p02", alias])
+
+    def encode(rows):
+        return b"".join(json.dumps(row).encode() + b"\r\n" for row in rows)
+
+    good = encode(events)
+    raw = "inv-1.bep.json"
+    publish_file = "inv-2.bep.json"
+    spec = {"id": "p02", "state": name, "selection": "none", "variant": "control",
+            "mode": "normal", "network": "fixture", "role": "crossing"}
+
+    def judge(label, captures, reasons, unreadable=None, unrequested=(), recorder_rows=(), unlistable=False,
+              publish_invocation=False, stage_argv=None, cache_failure=None, delete_failure=None,
+              extra_reasons=()):
+        root = scratch / label
+        args = SimpleNamespace(out=str(root), docker="unused", image="unused", repo_cache_volume=None,
+                               gazelle_source=None, pass_timeout=1)
+        run = run_case5.Run(args)
+        run.markers = {name: marker, "NPM_REGISTRY_TOKEN": other}
+
+        residual_events = []
+        set_aside = getattr(run_case5, "set_aside_echo", None)
+
+        def observe_echo(event, *args):
+            set_aside(event, *args)
+            residual_events.append(copy.deepcopy(event))
+
+        deleted = []
+        intact = {}
+        real_unlink = pathlib.Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name.endswith(".bep.json") and path.parent.name == "captures":
+                deleted.append(path.name)
+                if label == "echo-only":
+                    intact[path.name] = path.read_bytes() == captures[path.name]
+                if path.name == delete_failure:
+                    raise PermissionError("fixture delete denied")
+            return real_unlink(path, *args, **kwargs)
+
+        def capture(args, **kwargs):
+            mount = next(arg for arg in args if arg.endswith(":/rf6-out"))
+            folder = pathlib.Path(mount[:-len(":/rf6-out")])
+            for filename, data in captures.items():
+                (folder / filename).write_bytes(data)
+                if filename.startswith("inv-") and filename.endswith(".bep.json") and filename not in unrequested:
+                    prefix = filename.split(".")[0]
+                    argv = publish if publish_invocation and filename == publish_file else build
+                    if stage_argv is not None:
+                        argv = stage_argv[filename]
+                    (folder / (prefix + ".argv")).write_text("\n".join(argv) + "\n")
+                    (folder / (prefix + ".via")).write_text("protolake\n")
+                    (folder / (prefix + ".ordinal")).write_text(prefix[4:] + "\n")
+            return SimpleNamespace(returncode=0)
+
+        real_open = pathlib.Path.open
+
+        def open_capture(path, *args, **kwargs):
+            if path.name == unreadable and args[:1] == ("rb",):
+                raise PermissionError("fixture read denied")
+            return real_open(path, *args, **kwargs)
+
+        real_iterdir = pathlib.Path.iterdir
+
+        def list_folder(path):
+            if unlistable and path == root / "work":
+                raise PermissionError(errno.EACCES, "fixture listing denied", str(path))
+            if delete_failure and path.name == "captures":
+                return iter(sorted(real_iterdir(path)))
+            return real_iterdir(path)
+
+        # Exercise staging, deletion and the final record. The cache controls also
+        # use the real check_pass, with a complete recorder and invocation fixture.
+        output = io.StringIO()
+        with ExitStack() as stack:
+            for method in ("inspect_image", "make_tls", "setup", "cleanup"):
+                stack.enter_context(patch.object(run, method, return_value=None))
+            stack.enter_context(patch.object(run, "call", capture))
+            stack.enter_context(patch.object(run, "counts", side_effect=lambda pid: list(recorder_rows) if pid else []))
+            stack.enter_context(patch.object(run_case5, "Run", return_value=run))
+            stack.enter_context(patch.object(run_case5, "plan", return_value=[spec]))
+            if label == "echo-only" and set_aside is not None:
+                stack.enter_context(patch.object(run_case5, "set_aside_echo", observe_echo))
+            if stage_argv is None:
+                stack.enter_context(patch.object(run_case5, "check_pass", return_value=({"id": "p02"}, [])))
+            stack.enter_context(patch.object(sys, "argv", ["rf6", "--out", str(root), "--image", "unused"]))
+            stack.enter_context(patch.object(pathlib.Path, "open", open_capture))
+            stack.enter_context(patch.object(pathlib.Path, "iterdir", list_folder))
+            stack.enter_context(patch.object(pathlib.Path, "unlink", unlink))
+            stack.enter_context(redirect_stdout(output))
+            try:
+                code = run_case5.main()
+            except OSError:  # The earlier byte search propagates a read error.
+                code = 1
+        record_file = root / "record.json"
+        text = record_file.read_text() if record_file.is_file() else "{}"
+        record = json.loads(text)
+        failures = record.get("marker_search", {}).get("matches", [])
+        print("RF6-MARKER %s %s" % (label, "reject" if code else "accept"))
+        check(code == (1 if reasons or cache_failure else 0), label + ": incorrect driver exit code")
+        expected_reasons = list(reasons.items()) + list(extra_reasons)
+        check(len(failures) == len(expected_reasons) and all(
+            any(filename in f and reason in f for f in failures) for filename, reason in expected_reasons),
+            label + ": unexpected marker-search verdict or failure reason")
+        check(not has_marker((text + output.getvalue()).encode()), label + ": diagnostic disclosed a value")
+        check(not list(root.rglob("*.bep.json")), label + ": a build event file was kept")
+        if label == "escaped-capture":
+            child = root / "passes" / "p02" / "child.log"
+            check(child.is_file() and child.read_bytes() == b"<redacted>", label + ": escaped value was kept")
+        if label == "echo-only":
+            check(intact == {raw: True, publish_file: True}, label + ": raw events changed before deletion")
+            # Every field beside the checked assignments remains in the search input.
+            expected = copy.deepcopy(events + publish_events)
+            for event in expected:
+                if structured in event:
+                    event[structured]["sections"][0]["optionList"]["option"] = [normal]
+                elif "execRequest" in event:
+                    event["execRequest"]["environmentVariable"] = []
+                elif event.get("unstructuredCommandLine", {}).get("args", [])[:1] == ["build"]:
+                    event["unstructuredCommandLine"]["args"] = build
+            check(sorted(map(json.dumps, residual_events)) == sorted(map(json.dumps, expected)),
+                  label + ": a checked assignment remained or another event field left the search")
+            search = record.get("marker_search", {})
+            kept_files = sum(p.is_file() and p != record_file for p in root.rglob("*"))
+            check(search.get("files") == kept_files + 2, label + ": missing raw files in the search count")
+            counts = search.get("echo_counts", {}).get("p02", {})
+            check(counts == {raw: dict(option=4, args=2, execRequest=0, environmentVariable=0),
+                             publish_file: dict(option=6, args=0, execRequest=1, environmentVariable=3)},
+                  "incorrect per-pass carrier counts")
+        if delete_failure:
+            check(sorted(deleted) == sorted(f for f in captures if f.endswith(".bep.json")),
+                  label + ": a failed delete skipped another file")
+        if stage_argv is not None:
+            passes = record.get("passes", [])
+            entry = passes[0] if passes else {}
+            wanted = [cache_failure] if cache_failure else []
+            check(entry.get("failures") == wanted, label + ": incorrect cache verdict")
+            invocations = entry.get("invocations", [])
+            check(len(invocations) == len(stage_argv) and all(
+                i["remote_cache_hits"] == 2 and i["local_runs"] == 1 and i["upload"] is False for i in invocations),
+                label + ": missing metrics or upload evidence")
+        for path in root.rglob("*"):
+            if path.is_file():
+                check(not has_marker(path.read_bytes()), label + ": retained marker in " + path.name)
+        check(all(path.name == "recorder-counts-final.json" for path in (root / "work").iterdir()),
+              label + ": raw shim captures were kept")
+
+    judge("echo-only", {raw: good, publish_file: encode(publish_events)}, {}, publish_invocation=True)
+
+    def judge_exec(label, event, reason):
+        judge(label, {publish_file: encode([event])}, {publish_file: reason}, publish_invocation=True)
+
+    for label, key, value, reason in [
+        ("exec-longer-value", name, marker + "-suffix", name),
+        ("exec-unknown-name", "UNKNOWN", marker, name),
+        ("exec-unforwarded", "NPM_REGISTRY_TOKEN", other, "NPM_REGISTRY_TOKEN"),
+        ("exec-encoded-value", name, b64(marker), name),
+        ("exec-marker-name", marker, "ordinary", name),
+    ]:
+        judge_exec(label, exec_event([(key, value)]), "unexpected " + reason)
+    one = exec_event([("RF6_PASS", "p02")])
+    for key in ("argv", "workingDirectory", "environmentVariableToClear"):
+        event = copy.deepcopy(one)
+        value = b64("a/" + marker + "/z")
+        event["execRequest"][key] = value if key == "workingDirectory" else [value]
+        judge_exec("exec-" + key, event, "line 1 (execRequest) holds " + name)
+    for key in ("name", "value"):
+        event = copy.deepcopy(one)
+        event["execRequest"]["environmentVariable"][0][key] = "???"
+        judge_exec("exec-invalid-" + key, event, "invalid execRequest base64 " + key)
+    event = copy.deepcopy(one)
+    event["execRequest"]["environmentVariable"][0]["value"] = "YR=="  # nonzero padding bits
+    judge_exec("exec-padding", event, "noncanonical")
+    event = copy.deepcopy(one)
+    event["execRequest"]["environmentVariable"][0]["extra"] = "unused"
+    judge_exec("exec-entry-extra", event, "unclassified execRequest environment entry")
+    event = copy.deepcopy(one)
+    event["execRequest"]["extra"] = True
+    judge_exec("exec-unknown-key", event, "unclassified execRequest keys")
+    for key in one["execRequest"]:
+        event = copy.deepcopy(one)
+        del event["execRequest"][key]
+        judge_exec("exec-missing-" + key, event, "unclassified execRequest keys")
+    judge_exec("exec-duplicate-name", exec_event([("RF6_PASS", "p02")] * 2), "repeated execRequest environment name")
+    event = copy.deepcopy(one)
+    event["id"] = {"progress": {}}
+    judge_exec("exec-wrong-id", event, "unclassified execRequest")
+    judge("exec-unrequested", {publish_file: encode([one])}, {publish_file: "unclassified execRequest"},
+          unrequested=[publish_file])
+    judge("exec-in-build", {raw: encode([one])}, {raw: "unclassified execRequest"})
+    judge("args-in-run", {publish_file: encode([unstructured])}, {publish_file: "unclassified"},
+          publish_invocation=True)
+    for offset in range(3):
+        value = b64("x" * offset + marker + "-suffix")
+        event = {"id": {"progress": {}}, "progress": {"stdout": value}}
+        judge("encoded-offset-%d" % offset, {raw: good + encode([event]), "child.log": value.encode()},
+              {raw: "line 5 (progress) holds " + name, "child.log": name})
+    encoded_option = command_lines(build, [name + "=" + b64(marker)])
+    judge("encoded-option", {raw: encode(encoded_option)}, {raw: "unexpected " + name})
+    encoded_tag = copy.deepcopy(original)
+    encoded_tag[structured]["sections"][0]["optionList"]["option"][1]["effectTags"] = [b64(marker)]
+    judge("encoded-tag", {raw: encode([encoded_tag])}, {raw: "metadata holds " + name})
+    escaped_word = "".join("\\u%04x" % ord(c) for c in b64(marker)).encode()
+    judge("escaped-capture", {"child.log": escaped_word}, {"child.log": name})
+    late = encode([{"id": {"progress": {}}, "progress": {"stdout": b64(marker)}}])
+    judge("unrequested-encoded", {publish_file: late}, {publish_file: "line 1 (progress) holds " + name},
+          unrequested=[publish_file])
+    judge("after-bad-line", {raw: b"{\n" + late}, {raw: "line 2 (progress) holds " + name})
+
+    # A complete, otherwise passing pass through main. The second version changes
+    # one cache address. Both must still record the metrics read from the raw files.
+    stage_argv = {}
+    stage = {"protolake.log": ((REPORT + "\n") * 5).encode()}
+    replies = []
+    for seq, argv in enumerate((argv for argv in OWN if argv[0] != "info"), 1):
+        filename = "inv-%d.bep.json" % seq
+        stage_argv[filename] = argv
+        stage[filename] = encode(bep_events(False, run_case5.ADDRESS["default"]))
+        replies += [row("p02.%d" % seq, "GET", status) for status in ("200", "404")]
+    judge("stage-good", stage, {}, recorder_rows=replies, stage_argv=stage_argv)
+    stage[raw] = encode(bep_events(False, "http://fixture/wrong"))
+    cache_failure = ("p02 (none, REGISTRY_TOKEN, control): invocation 1 (gazelle) uses cache http:wrong,"
+                     " expected http:default")
+    judge("stage-bad-cache", stage, {}, recorder_rows=replies, stage_argv=stage_argv, cache_failure=cache_failure)
+    judge("stage-bad-cache-delete", stage, {raw: "could not delete build event file"}, recorder_rows=replies,
+          stage_argv=stage_argv, cache_failure=cache_failure, delete_failure=raw)
+    for bad in (False, True):
+        data = good + late if bad else good
+        judge("delete-during-failure" if bad else "delete-after-success", {raw: data, publish_file: good},
+              {raw: "could not delete build event file"}, delete_failure=raw,
+              extra_reasons=[(raw, "(progress) holds " + name)] if bad else [])
+
+    for label, value, token in [
+        ("longer-value", assignment + "-suffix", name),
+        ("unforwarded-token", "NPM_REGISTRY_TOKEN=" + other, "NPM_REGISTRY_TOKEN"),
+        ("unknown-name", "UNKNOWN=" + marker, name),
+    ]:
+        judge(label, {raw: encode(command_lines(build, [value]))}, {raw: "unexpected " + token + " in client_env"})
+
+    residual = {"sectionLabel": "residual", "chunkList": {"chunk": [publish[2], "--client_env=" + alias]}}
+    chunk_event = copy.deepcopy(publish_events[1])
+    chunk_event[structured]["sections"][0] = residual
+    judge("chunk-form", {publish_file: encode([chunk_event])}, {publish_file: "unclassified"}, publish_invocation=True)
+    startup = copy.deepcopy(publish_events[0])
+    startup[structured]["sections"][0]["sectionLabel"] = "startup options"
+    judge("other-section", {publish_file: encode([startup])}, {publish_file: "unclassified"}, publish_invocation=True)
+
+    judge("other-event", {raw: good + encode([{"id": {"progress": {}}, "progress": {"stdout": marker}}])},
+          {raw: name})
+    judge("sibling-field", {raw: encode([dict(original, extra=other)])}, {raw: "NPM_REGISTRY_TOKEN"})
+    extra = copy.deepcopy(canonical)
+    extra["structuredCommandLine"]["sections"][0]["optionList"]["option"][1]["metadataTags"].append(marker)
+    judge("option-metadata", {raw: encode([extra])}, {raw: name})
+    tool = copy.deepcopy(original)
+    tool["id"]["structuredCommandLine"]["commandLineLabel"] = "tool"
+    tool["structuredCommandLine"]["commandLineLabel"] = "tool"
+    judge("other-label", {raw: encode([tool])}, {raw: "unclassified"})
+    judge("unrequested", {raw: good, "inv-98.bep.json": good}, {"inv-98.bep.json": "unclassified"},
+          unrequested=["inv-98.bep.json"])
+    judge("ordinary-captures", {raw: good, "child.log": word.encode(), "inv-7.argv": marker.encode()},
+          {"child.log": name, "inv-7.argv": name, "recorder-counts.json": "NPM_REGISTRY_TOKEN"},
+          recorder_rows=[dict(row("p02.1", "GET", "200"), extra=other)])
+
+    child_log = scratch / "ordinary-captures" / "passes" / "p02" / "child.log"
+    check(child_log.is_file() and child_log.read_bytes() == ("--client_env=" + name + "=<redacted>").encode(),
+          "ordinary-captures: child.log must keep the assignment with only the marker redacted")
+
+    # Valid records on both sides of an invalid line cannot make the file complete.
+    escaped = b'{"id":{"progress":{}},"progress":{"stdout":"\\' + marker.encode() + b'"}}' + b"\n"
+    judge("raw-escape", {raw: good + escaped}, {raw: "overlaps a JSON escape"})
+    judge("unparsable", {raw: good + b"{\n" + good}, {raw: "unreadable build event"})
+    judge("unreadable", {raw: good}, {raw: "could not read"}, unreadable=raw)
+    judge("unlistable", {raw: good}, {"work": "could not enumerate"}, unlistable=True)
+    judge("empty", {raw: good, "inv-2.bep.json": b""}, {"inv-2.bep.json": "empty"})
+    judge("missing", {raw: good, "inv-2.argv": b"build\n", "inv-2.via": b"path\n", "inv-2.ordinal": b"2\n"},
+          {"inv-2.bep.json": "missing"})
+    judge("duplicate-key", {raw: good + b'{"id":{},"note":"first","note":"last"}\n'}, {raw: "repeated JSON key"})
+
+    # Exercise every key used to recognize an echo with non-producer types. Each
+    # file gets its own diagnosis; the valid prefix holds an echo for the base control.
+    words = "unstructuredCommandLine"
+    options = (structured, "sections", 0, "optionList")
+    chunks = (structured, "sections", 1, "chunkList")
+    keys = [
+        (canonical, ()), (canonical, ("id",)), (canonical, ("id", structured)),
+        (canonical, ("id", structured, "commandLineLabel")), (canonical, (structured,)),
+        (canonical, (structured, "commandLineLabel")), (canonical, (structured, "sections")),
+        (canonical, (structured, "sections", 0)), (canonical, (structured, "sections", 0, "sectionLabel")),
+        (canonical, options), (canonical, options + ("option",)),
+        (canonical, options + ("option", 1)), (original, chunks), (original, chunks + ("chunk",)),
+        (original, chunks + ("chunk", 0)), (unstructured, ("id", words)), (unstructured, (words,)),
+        (unstructured, (words, "args")), (unstructured, (words, "args", 1)),
+    ]
+    for key in ("optionName", "optionValue", "combinedForm", "effectTags", "metadataTags"):
+        keys.append((canonical, options + ("option", 1, key)))
+    captures = {}
+    for source, keys_to_field in keys:
+        for wrong in (None, 0, [], {}, True):
+            event = copy.deepcopy(source)
+            parent = [event]
+            key = 0
+            for part in keys_to_field:
+                parent, key = parent[key], part
+            if type(parent[key]) is type(wrong):
+                continue
+            parent[key] = wrong
+            captures["inv-%d.bep.json" % (len(captures) + 100)] = good + encode([event if keys_to_field else wrong])
+    judge("wrong-types", captures, {filename: "line" for filename in captures})
+
+    request = one["execRequest"]
+    paths = [("execRequest",), ("id", "execRequest")]
+    paths += [("execRequest", key) for key in request]
+    paths += [("execRequest", key, 0) for key in ("argv", "environmentVariable", "environmentVariableToClear")]
+    paths += [("execRequest", "environmentVariable", 0, key) for key in ("name", "value")]
+    for path in paths:
+        for index, wrong in enumerate((None, 0, [], {}, True)):
+            event = copy.deepcopy(one)
+            parent = event
+            for key in path[:-1]:
+                parent = parent[key]
+            if type(parent[path[-1]]) is type(wrong):
+                continue
+            parent[path[-1]] = wrong
+            label = "exec-type-%s-%d" % ("-".join(map(str, path)), index)
+            judge_exec(label, event, "line 1")
+
+    invalid = ["\u00a0{}", "\u2028{}", "\f{}", "\ufeff{}", '{"id":{},"n":\u22121}',
+               '{"id":{},"n":.5}', '{"id":{},"s":"\\ud800"}']
+    captures = {"inv-%d.bep.json" % i: good + text.encode() + b"\n" for i, text in enumerate(invalid, 1)}
+    captures["inv-8.bep.json"] = good + b'{"id":{},"s":"\xff"}\n'
+    judge("invalid-json", captures, {filename: "unreadable" for filename in captures})
+    # A different case is ordinary data. Tabs and CRLF are JSON whitespace.
+    case = copy.deepcopy(canonical)
+    case["structuredCommandLine"]["sections"][0]["optionList"]["option"][1] = {
+        "optionName": "Client_env", "optionValue": name + "=" + marker}
+    judge("different-case", {raw: good + b"\t" + encode([case])}, {raw: name})
+
 
 # --- the shim -------------------------------------------------------------------------------
 
@@ -408,10 +814,10 @@ def shim_part(scratch):
 
 
 def main():
-    parts = {"recorder": recorder_part, "checks": checks_part, "shim": shim_part}
+    parts = {"recorder": recorder_part, "checks": checks_part, "shim": shim_part, "markers": marker_controls}
     part = sys.argv[1] if len(sys.argv) == 2 else ""
     if part not in parts:
-        print("usage: selftest.py recorder|checks|shim", file=sys.stderr)
+        print("usage: selftest.py recorder|checks|shim|markers", file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory(prefix="rf6-selftest-") as scratch:
         parts[part](pathlib.Path(scratch))
