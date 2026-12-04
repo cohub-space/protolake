@@ -238,6 +238,8 @@ class WheelBuilderOfflineTest {
                 Arguments.of("slow", REPORT, "timed out after 60 seconds and printed"),
                 // Three 20-second answers leave the fourth probe with no time.
                 Arguments.of("spent-budget", REPORT, "timed out after 60 seconds and printed"),
+                // Quarter seconds let each later probe check a fractional timeout with exact equality.
+                Arguments.of("fractional-budget", REPORT, "timed out after 60 seconds and printed"),
                 Arguments.of("nonzero", REPORT, "the check exited 7 and printed"),
                 Arguments.of("nonzero", "probe stopped", "the check exited 7 and printed b'probe stopped'"));
     }
@@ -252,7 +254,7 @@ class WheelBuilderOfflineTest {
                 import os, subprocess, sys, time
                 run = subprocess.run
                 mode = os.environ["PROBE_MODE"]
-                seconds_per_answer = {"slow": 40, "spent-budget": 20}.get(mode)
+                seconds_per_answer = {"slow": 40, "spent-budget": 20, "fractional-budget": 19.75}.get(mode)
                 if seconds_per_answer is not None:
                     elapsed = 0
                     time.monotonic = lambda: elapsed
