@@ -236,6 +236,8 @@ class WheelBuilderOfflineTest {
                 Arguments.of("utf8", "", "codec can't decode byte"),
                 Arguments.of("timeout", "", "timed out after 60 seconds and printed nothing"),
                 Arguments.of("slow", REPORT, "timed out after 60 seconds and printed"),
+                // Three 20-second answers leave the fourth probe with no time.
+                Arguments.of("spent-budget", REPORT, "timed out after 60 seconds and printed"),
                 Arguments.of("nonzero", REPORT, "the check exited 7 and printed"),
                 Arguments.of("nonzero", "probe stopped", "the check exited 7 and printed b'probe stopped'"));
     }
@@ -249,25 +251,28 @@ class WheelBuilderOfflineTest {
         write(stubs.resolve("sitecustomize.py"), """
                 import os, subprocess, sys, time
                 run = subprocess.run
-                if os.environ["PROBE_MODE"] == "slow":
+                mode = os.environ["PROBE_MODE"]
+                seconds_per_answer = {"slow": 40, "spent-budget": 20}.get(mode)
+                if seconds_per_answer is not None:
                     elapsed = 0
                     time.monotonic = lambda: elapsed
                 def answer(args, **kwargs):
                     if args[:2] in ([sys.executable, "-"], [sys.executable, "-c"]):
-                        mode = os.environ["PROBE_MODE"]
                         if mode == "launch":
                             raise OSError("probe unavailable")
                         if mode == "utf8":
                             return subprocess.CompletedProcess(args, 0, bytes([255]), b"")
                         if mode == "timeout":
                             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-                        if mode == "slow":
+                        if seconds_per_answer is not None:
                             global elapsed
-                            assert kwargs["timeout"] == 60 - elapsed, (elapsed, kwargs["timeout"])
-                            if kwargs["timeout"] < 40:
+                            timeout = kwargs["timeout"]
+                            if timeout != 60 - elapsed:
+                                raise AssertionError(f"{args[-1]} got {timeout}s with {60 - elapsed}s left")
+                            if timeout < seconds_per_answer:
                                 output = os.environ["PROBE_STDOUT"].encode()
-                                raise subprocess.TimeoutExpired(args, kwargs["timeout"], output)
-                            elapsed += 40
+                                raise subprocess.TimeoutExpired(args, timeout, output)
+                            elapsed += seconds_per_answer
                         return subprocess.CompletedProcess(args, 7 if mode == "nonzero" else 0,
                                                            os.environ["PROBE_STDOUT"].encode(), b"")
                     return run(args, **kwargs)
