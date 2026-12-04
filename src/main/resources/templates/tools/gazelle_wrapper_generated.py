@@ -4,6 +4,11 @@
 Wrapper script that runs Gazelle in two passes:
 1. First pass: Standard Gazelle generates proto_library rules
 2. Second pass: Protolake extension generates service bundle rules
+
+For running them by hand. A protolake build runs the same two passes itself,
+not through this script, so that each bazel run ends with the options
+ProtoLake adds (--remote_upload_local_results=false while a registry token is
+set); the bazel runs below get none of them.
 """
 
 import os

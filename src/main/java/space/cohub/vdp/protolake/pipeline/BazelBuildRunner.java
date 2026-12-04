@@ -18,9 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Executes Bazel build commands.
@@ -50,10 +48,9 @@ public class BazelBuildRunner {
     @ConfigProperty(name = "protolake.build.bazel-options", defaultValue = "--jobs=4")
     String defaultBazelOptions;
 
-    // Allowed values for PROTOLAKE_BAZEL_CONFIG env var.
-    // Each value maps to a --config=<name> flag in Bazel, which selects
-    // a named config profile from .bazelrc / .bazelrc.remote-cache.
-    private static final Set<String> ALLOWED_BAZEL_CONFIGS = Set.of("ci", "remote", "local");
+    // The environment PROTOLAKE_BAZEL_CONFIG, the registry tokens and MAVEN_REPO are read from:
+    // the process's own, which every Bazel process it starts inherits.
+    Map<String, String> environment = System.getenv();
 
     /**
      * Cleans bazel cache for a lake.
@@ -262,7 +259,7 @@ public class BazelBuildRunner {
             // maven_publish reads MAVEN_USER / MAVEN_PASSWORD. The registry-token
             // model used everywhere else maps to MAVEN_PASSWORD with a fixed
             // MAVEN_USER ("oauth2accesstoken" is the convention for GCP AR).
-            String registryToken = System.getenv("REGISTRY_TOKEN");
+            String registryToken = environment.get("REGISTRY_TOKEN");
             if (registryToken != null && !registryToken.isEmpty()) {
                 publishEnv.putIfAbsent("MAVEN_USER", "oauth2accesstoken");
                 publishEnv.putIfAbsent("MAVEN_PASSWORD", registryToken);
@@ -271,7 +268,7 @@ public class BazelBuildRunner {
                 // metadata" — on a private registry that would replace the version
                 // list with the one version just published. Same token, netrc form,
                 // before any target runs; failing to write it fails the phase (closed).
-                java.util.Optional<String> host = NetrcFile.registryHost(System.getenv("MAVEN_REPO"), registryToken);
+                java.util.Optional<String> host = NetrcFile.registryHost(environment.get("MAVEN_REPO"), registryToken);
                 if (host.isPresent()) {
                     NetrcFile.ensureMachineEntry(Path.of(System.getProperty("user.home")),
                             host.get(), "oauth2accesstoken", registryToken);
@@ -306,7 +303,10 @@ public class BazelBuildRunner {
 
                 LOG.infof("Running publish target: %s", target);
                 // bazel run, with --nokeep_going to override the lake's .bazelrc
-                // (build --keep_going) for the implicit build phase of `run`.
+                // (build --keep_going) for the implicit build phase of `run`. It
+                // passes no PROTOLAKE_BAZEL_CONFIG selection, as before; BazelCommand
+                // ends its options with the no-upload option while a registry token
+                // reaches Bazel, publishEnv included.
                 String output = publishEnv.isEmpty()
                     ? bazelCommand.runWithOutput(lakeRoot, "run", "--nokeep_going", target)
                     : bazelCommand.runWithOutput(lakeRoot, publishEnv, "run", "--nokeep_going", target);
@@ -406,7 +406,7 @@ public class BazelBuildRunner {
      * plain target with a warning rather than publishing nothing.
      */
     private List<String> selectMavenTargetsForMode(List<String> targets) {
-        return selectMavenTargetsForMode(targets, System.getenv("MAVEN_REPO"));
+        return selectMavenTargetsForMode(targets, environment.get("MAVEN_REPO"));
     }
 
     static List<String> selectMavenTargetsForMode(List<String> targets, String mavenRepo) {
@@ -451,7 +451,7 @@ public class BazelBuildRunner {
             throws IOException {
         List<String> args = new ArrayList<>();
         args.add("build");
-        args.addAll(sharedOptions(extractVersionActionEnvs(metadata)));
+        args.addAll(sharedOptions(lakeRoot, extractVersionActionEnvs(metadata), true));
         args.add("--nokeep_going");
         args.add("--aspects=" + aspect);
         args.add("--output_groups=" + outputGroup);
@@ -467,7 +467,7 @@ public class BazelBuildRunner {
     public Path bazelBin(Path lakeRoot, BuildOperationMetadata metadata) throws IOException {
         List<String> args = new ArrayList<>();
         args.add("info");
-        args.addAll(sharedOptions(extractVersionActionEnvs(metadata)));
+        args.addAll(sharedOptions(lakeRoot, extractVersionActionEnvs(metadata), false));
         args.add("bazel-bin");
         String output = bazelCommand.runWithOutput(lakeRoot, args.toArray(new String[0]));
         return bazelBinFrom(output)
@@ -555,12 +555,16 @@ public class BazelBuildRunner {
 
     /**
      * The options every build of a lake passes, before its target patterns: the
-     * default options, the PROTOLAKE_BAZEL_CONFIG profile and the version
-     * action_envs. Builds that agree on them share Bazel's analysis cache;
-     * {@code --action_env} is part of the configuration, so a build without the
-     * main build's values would discard it.
+     * default options, what PROTOLAKE_BAZEL_CONFIG selects (the lake defines it, see
+     * {@link BazelConfigSelection}) and the version action_envs. Builds that agree on
+     * them share Bazel's analysis cache; {@code --action_env} is part of the
+     * configuration, so a build without the main build's values would discard it.
+     * An invocation that {@code builds} logs the selection line when it passes a
+     * project-cache configuration, so the job log shows the effective configuration and whether the
+     * selected bucket matched the rendered file or, for a selection naming no bucket, that the file
+     * is used unchecked.
      */
-    private List<String> sharedOptions(Map<String, String> actionEnvs) {
+    private List<String> sharedOptions(Path lakeRoot, Map<String, String> actionEnvs, boolean builds) {
         List<String> args = new ArrayList<>();
         if (defaultBazelOptions != null && !defaultBazelOptions.isEmpty()) {
             for (String option : defaultBazelOptions.split(" ")) {
@@ -570,18 +574,15 @@ public class BazelBuildRunner {
             }
         }
 
-        // PROTOLAKE_BAZEL_CONFIG (e.g. "ci") selects a named profile in
-        // .bazelrc / .bazelrc.remote-cache.
-        String bazelConfig = System.getenv("PROTOLAKE_BAZEL_CONFIG");
-        if (bazelConfig != null && !bazelConfig.isEmpty()) {
-            String normalized = bazelConfig.toLowerCase(Locale.ROOT);
-            if (ALLOWED_BAZEL_CONFIGS.contains(normalized)) {
-                args.add("--config=" + normalized);
-            } else {
-                LOG.warnf("Ignoring unknown PROTOLAKE_BAZEL_CONFIG value '%s'. Allowed: %s",
-                        bazelConfig, ALLOWED_BAZEL_CONFIGS);
-            }
+        BazelConfigSelection.Result selection = BazelConfigSelection.select(
+                environment.get(BazelConfigSelection.VARIABLE), lakeRoot, environment);
+        for (String warning : selection.warnings()) {
+            LOG.warn(warning);
         }
+        if (builds && selection.line() != null) {
+            LOG.info(selection.line());
+        }
+        args.addAll(selection.options());
 
         if (actionEnvs != null) {
             for (var entry : actionEnvs.entrySet()) {
@@ -603,7 +604,7 @@ public class BazelBuildRunner {
                                         Map<String, String> actionEnvs) {
         List<String> args = new ArrayList<>();
         args.add(command);
-        args.addAll(sharedOptions(actionEnvs));
+        args.addAll(sharedOptions(lakeRoot, actionEnvs, true));
         args.add("--keep_going");
         args.add("--show_progress");
         args.add("--progress_report_interval=10");

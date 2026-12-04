@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -484,6 +485,51 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         assertFileDoesNotContain(lakePath.resolve(".bazelrc.remote-cache"),
             "--remote_cache="
         );
+    }
+
+    @Test
+    void testBazelrcTryImportsProjectCacheFile() throws IOException {
+        Lake lake = createTestLake("project-cache-lake");
+        Path lakePath = basePath.resolve("project-cache-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        // A new lake's .bazelrc imports the project cache file beside the lake.yaml one, once,
+        // with try-import: Bazel skips a try-imported file that is missing, where a plain import
+        // of a missing file is fatal.
+        List<String> lines = Files.readAllLines(lakePath.resolve(".bazelrc"));
+        assertThat(lines).contains("try-import %workspace%/.bazelrc.remote-cache");
+        assertThat(lines.stream()
+                .filter(line -> !line.strip().startsWith("#") && line.contains(".bazelrc.cohub-cache")))
+            .containsExactly("try-import %workspace%/.bazelrc.cohub-cache");
+
+        // ProtoLake never writes the file itself (the cohub engine renders it), so every lake
+        // it creates starts in the missing-file case and builds as before.
+        assertThat(lakePath.resolve(".bazelrc.cohub-cache")).doesNotExist();
+    }
+
+    @Test
+    void testBazelrcNamesBothVariablesADeveloperSetsToReadTheProjectCache() throws IOException {
+        Lake lake = createTestLake("project-cache-opt-in-lake");
+        Path lakePath = basePath.resolve("project-cache-opt-in-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        // Opting in takes two variables for ./protolakew, and the lake's own text names both:
+        // the selection alone leaves Bazel in the container with no credentials.
+        List<String> comments = Files.readAllLines(lakePath.resolve(".bazelrc")).stream()
+            .filter(line -> line.startsWith("#")).toList();
+        assertThat(String.join("\n", comments))
+            .contains("PROTOLAKE_BAZEL_CONFIG=cohub-cache", "GOOGLE_APPLICATION_CREDENTIALS");
+
+        // What the text rests on: the wrapper hands the selection on, and mounts a credentials
+        // file only when that variable names one.
+        assertFileContains(lakePath.resolve("protolakew"),
+            "-e \"PROTOLAKE_BAZEL_CONFIG=${PROTOLAKE_BAZEL_CONFIG}\"",
+            "-v \"${GOOGLE_APPLICATION_CREDENTIALS}:/tmp/gcloud-credentials.json:ro\"",
+            "-e \"GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcloud-credentials.json\"");
     }
 
     // Helper method to create a test lake

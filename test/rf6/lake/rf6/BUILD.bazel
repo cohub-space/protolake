@@ -1,0 +1,6 @@
+# gazelle:ignore
+# The rf6 harness's package (E11 case 5): the aspect and the salt files its shim writes.
+exports_files(
+    ["hit.txt", "miss.txt", "rf6.bzl"],
+    visibility = ["//visibility:public"],
+)
