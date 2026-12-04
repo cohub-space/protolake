@@ -77,8 +77,10 @@ class BazelBuildOptionsTest {
     }
 
     /**
-     * The value injected into the runner's options field: application.yaml under {@code overrides}, resolved by
-     * the name, type and default the field itself declares, through the call Quarkus checks injection points with.
+     * The runner's options value as this test resolves it: application.yaml under {@code overrides}, by the name,
+     * type and default the field itself declares, through {@code ConfigProducerUtil.getValue}'s
+     * {@code (String, Type, String, Config)} overload. In the service (Quarkus 3.40.1.1, smallrye-config 3.17.2)
+     * smallrye's {@code ConfigProducer} supplies the field through the {@code (InjectionPoint, Config)} overload.
      */
     private static Object resolvedOptions(Map<String, String> overrides) throws Exception {
         var yaml = BazelBuildOptionsTest.class.getResource("/application.yaml");
