@@ -33,6 +33,8 @@ public class BuildPipelineFixture {
             .thenThrow(new AssertionError("Build tests must not query publish targets"));
         pipeline.bazelBuildRunner = spy(new BazelBuildRunner());
         pipeline.bazelBuildRunner.bazelCommand = bazel;
+        // publishLocal is stubbed because the real publish phase can write REGISTRY_TOKEN into ~/.netrc when
+        // MAVEN_REPO is set too; the query stub above throws if a build test still reaches that phase.
         doAnswer(call -> call.getArgument(2)).when(pipeline.bazelBuildRunner)
             .publishLocal(any(), anyString(), any(), any());
         return pipeline;
