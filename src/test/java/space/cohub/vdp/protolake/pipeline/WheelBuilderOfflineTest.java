@@ -107,11 +107,17 @@ class WheelBuilderOfflineTest {
     @Test
     void pipLookupCannotDisableLocalDistutilsForSetuptools() throws Exception {
         assertToolchain(true, true, true, """
+                import traceback
+
                 class DistutilsFinder:
                     local_distutils = True
                     def find_spec(self, fullname, path, target=None):
                         if fullname == "pip":
                             assert "setuptools" not in sys.modules, "pip lookup inherited a setuptools import"
+                            # setuptools 58 reads each frame's __file__ when checking for a build script.
+                            if any(frame.f_globals["__file__"].endswith("setup.py")
+                                   for frame, _ in traceback.walk_stack(None)):
+                                return
                             self.local_distutils = False
 
                 distutils_finder = DistutilsFinder()
@@ -257,6 +263,7 @@ class WheelBuilderOfflineTest {
                             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
                         if mode == "slow":
                             global elapsed
+                            assert kwargs["timeout"] == 60 - elapsed, (elapsed, kwargs["timeout"])
                             if kwargs["timeout"] < 40:
                                 output = os.environ["PROBE_STDOUT"].encode()
                                 raise subprocess.TimeoutExpired(args, kwargs["timeout"], output)
