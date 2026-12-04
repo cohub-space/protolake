@@ -54,6 +54,7 @@ class LakeInitializerBufLockTest {
     private boolean readOnlyTools;
     private boolean toolsWritable;
     private boolean renderFails;
+    private boolean finishCompetingCreation;
     private boolean gitLeavesMetadata;
     private boolean tempDeleteFails;
     private String updateConfig;
@@ -80,6 +81,24 @@ class LakeInitializerBufLockTest {
         assertThat(updateProto).contains("import public \"google/api/annotations.proto\";",
                 "import public \"buf/validate/validate.proto\";");
         assertThat(Files.readString(base.resolve("demo/buf.lock"))).isEqualTo(FIRST_LOCK);
+    }
+
+    @Test
+    void losingReservationKeepsTheCompletedLake() throws IOException {
+        Path lake = base.resolve("demo");
+        finishCompetingCreation = true;
+        assertThatThrownBy(() -> initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), ""))
+                .isInstanceOf(LakeInitializer.ReservationConflict.class)
+                .hasMessageStartingWith("Cannot reserve " + lake.resolve("lake.yaml") + " because it already exists.\nRemoved: []")
+                .hasMessageContaining("Left " + lake + " (directory is not empty).")
+                .satisfies(error -> assertKept(error, lake.resolve("lake.yaml"), lake.resolve("buf.lock")))
+                .hasMessageEndingWith("Another creation may be running in this folder. Wait for it to finish."
+                        + " If it succeeded, use that lake."
+                        + " If it failed, follow its account for any remaining entries, then retry creation.")
+                .hasMessageNotContaining("Move").hasMessageNotContaining("clear").hasMessageNotContaining("delete");
+        assertThat(Files.readString(lake.resolve("lake.yaml"))).isEqualTo("lake.yaml.tmpl");
+        assertThat(Files.readString(lake.resolve("buf.lock"))).isEqualTo(FIRST_LOCK);
+        assertThat(steps).containsOnlyOnce("git commit Initialize ProtoLake: demo");
     }
 
     @Test
@@ -594,6 +613,14 @@ class LakeInitializerBufLockTest {
 
     private LakeInitializer initializer() {
         LakeInitializer initializer = new LakeInitializer() {
+            @Override
+            void beforeLakeReservation(Path lake) throws IOException {
+                if (finishCompetingCreation) {
+                    finishCompetingCreation = false;
+                    initializer().initializeLake("demo", "", "", LakeConfig.getDefaultInstance(), "");
+                }
+            }
+
             @Override
             void deleteCreatedEntry(Path path) throws IOException {
                 if (tempDeleteFails && path.toString().endsWith(".proto")) {

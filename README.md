@@ -73,6 +73,11 @@ init places a temporary proto. It lists these conflicts even if the file is your
 Move the named entries aside and create again, or copy your sources and
 `buf.yaml`, if present, into an empty lake folder and create there.
 
+Run one creation at a time per lake folder. If `lake.yaml` appears after init
+checks the folder, another creation may be running. Wait for it to finish.
+If it succeeded, use that lake. If it failed, follow its account for any
+remaining entries, then retry creation.
+
 An interrupted init can leave the temporary proto and other listed entries.
 After a failed init, correct the reported cause. If the account names entries
 to move aside, move those before retrying in place. An API `DeleteLake` that
