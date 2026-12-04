@@ -82,6 +82,13 @@ def fail(message):
 def protolake_env():
     env = dict(os.environ)
     env.update(HOME="/home/protolake", PROTO_LAKE_BASE_PATH=str(BASE), LC_ALL="C")
+    # protolakew's publish defaults (protolakew.sh.tmpl:209-213), filled as its ${NAME:-default} does:
+    # local destinations, npm skipped. maven_publish refuses an unset MAVEN_REPO.
+    for name, value in (("NPM_PUBLISH_MODE", "skip"),
+                        ("MAVEN_REPO", "file:///home/protolake/.m2/repository"),
+                        ("PYPI_REPO", "/home/protolake/.cache/pip/simple")):
+        if not env.get(name):
+            env[name] = value
     return env
 
 
@@ -109,6 +116,9 @@ def fixture():
     protolake = ["java", "-jar", "/deployments/app.jar"]
     run_as_protolake(protolake + ["init", "--name", LAKE.name])
     run_as_protolake(protolake + ["create-bundle", "--name", "svc", "--bundle-prefix", "acme",
+                                  "--java-artifact-id", "svc-proto",
+                                  "--python-package-name", "svc_proto",
+                                  "--js-package-name", "@example/svc-proto",
                                   "--lake-path", str(LAKE)])
 
     lake_yaml = (LAKE / "lake.yaml").read_text()

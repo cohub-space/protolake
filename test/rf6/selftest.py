@@ -14,6 +14,7 @@ network beyond one loopback socket.
       must log the read configuration; then the run's last read of the recorder, which fails a
       tagged row no pass's read returned. The marker controls exercise the search and the
       checks on raw build events before deletion. Run them alone with the markers part.
+      The container controls check the fixture's bundle coordinates and the wrapper's publish defaults.
   python3 -I -B test/rf6/selftest.py shim
       bazel-shim.sh itself, under the two names container.py installs it as, in front of a
       stub for the real bazel: what it records of an invocation ProtoLake starts and of one a
@@ -223,7 +224,47 @@ def run_pass(scratch, pid, state, invocations, log_lines, stray=(), selection="n
     return run_case5.check_pass(spec, pass_dir, 0, counts, log_lines)[1]
 
 
+def container_controls(scratch):
+    # Observe the fixture's CLI calls up to its first read of the generated lake.
+    class LakeRead(Exception):
+        pass
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(container, "LAKE", scratch / "fixture"))
+        stack.enter_context(patch.object(os, "chown"))
+        run = stack.enter_context(patch.object(container, "run_as_protolake"))
+        stack.enter_context(patch.object(pathlib.Path, "read_text", side_effect=LakeRead))
+        try:
+            container.fixture()
+        except LakeRead:
+            pass
+    commands = [call.args[0] for call in run.call_args_list]
+    bundles = [argv[4:] for argv in commands if argv[3:4] == ["create-bundle"]]
+    for option, value in (("--java-artifact-id", "svc-proto"), ("--python-package-name", "svc_proto"),
+                          ("--js-package-name", "@example/svc-proto")):
+        check(len(bundles) == 1 and bundles[0].count(option) == 1 and
+              (option, value) in zip(bundles[0], bundles[0][1:]), "fixture create-bundle " + option)
+
+    supplied = {"NPM_PUBLISH_MODE": "fixture-mode", "MAVEN_REPO": "https://maven.invalid/fixture",
+                "PYPI_REPO": "https://pypi.invalid/fixture"}
+    for name, default in (("NPM_PUBLISH_MODE", "skip"), ("MAVEN_REPO", "file:///home/protolake/.m2/repository"),
+                          ("PYPI_REPO", "/home/protolake/.cache/pip/simple")):
+        wrong = []
+        for state, value, expected in (("unset", None, default), ("empty", "", default),
+                                       ("set", supplied[name], supplied[name])):
+            inputs = supplied.copy()
+            if value is None:
+                del inputs[name]
+            else:
+                inputs[name] = value
+            with patch.object(os, "environ", inputs):
+                if container.protolake_env().get(name) != expected:
+                    wrong.append(state)
+        check(not wrong, "publish environment for %s: %s" % (name, ", ".join(wrong)))
+
+
 def checks_part(scratch):
+    container_controls(scratch)
     own = [(argv, "protolake", False, []) for argv in OWN]
     nested = (["run", "//:gazelle", NO_UPLOAD], "path", False, [])
     # A nested gazelle run with uploads enabled attempts a PUT without the no-upload option.
