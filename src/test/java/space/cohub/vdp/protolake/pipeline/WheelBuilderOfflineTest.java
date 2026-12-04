@@ -32,13 +32,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * The wheel builder reads no package index: pip runs with
  * {@code --no-build-isolation} and {@code --no-index}, and only when the
- * interpreter has pip, setuptools and a bdist_wheel provider; otherwise the
- * builder exits 1 before pip, naming each missing module and the fix. Runs the
- * builder template through python3, as ApiSpecPackagingTest does.
+ * interpreter has pip, setuptools and a bdist_wheel provider. The builder
+ * names each missing requirement or reports why it could not check, then
+ * exits 1 before pip. Runs the builder template through python3, as
+ * ApiSpecPackagingTest does.
  *
  * <p>A stub package on PYTHONPATH stands for a present module, and a
  * sitecustomize there hides a missing one, in the builder and in the children
- * it starts (its toolchain check and pip). The stub pip records its arguments
+ * it starts. One case installs a finder whose pip lookup disables local
+ * distutils for subsequent setuptools imports. The stub pip records its arguments
  * and writes a wheel. Skipped when python3 is not on the PATH.
  */
 class WheelBuilderOfflineTest {
@@ -99,8 +101,32 @@ class WheelBuilderOfflineTest {
     @MethodSource("toolchains")
     void pipRunsOnlyWithPipSetuptoolsAndABdistWheelProvider(boolean pip, boolean setuptools, boolean provider)
             throws Exception {
+        assertToolchain(pip, setuptools, provider, "", "");
+    }
+
+    @Test
+    void pipLookupCannotDisableLocalDistutilsForSetuptools() throws Exception {
+        assertToolchain(true, true, true, """
+                class DistutilsFinder:
+                    local_distutils = True
+                    def find_spec(self, fullname, path, target=None):
+                        if fullname == "pip":
+                            assert "setuptools" not in sys.modules, "pip lookup inherited a setuptools import"
+                            self.local_distutils = False
+
+                distutils_finder = DistutilsFinder()
+                sys.meta_path.insert(0, distutils_finder)
+                """, """
+                import sys
+                finder = sys.modules["sitecustomize"].distutils_finder
+                assert finder in sys.meta_path and finder.local_distutils, "expected setuptools' local distutils"
+                """);
+    }
+
+    private void assertToolchain(boolean pip, boolean setuptools, boolean provider,
+                                 String startupHook, String setuptoolsCheck) throws Exception {
         Path stubs = Files.createDirectories(tmp.resolve("stubs"));
-        write(stubs.resolve("sitecustomize.py"), SITECUSTOMIZE);
+        write(stubs.resolve("sitecustomize.py"), SITECUSTOMIZE + startupHook);
         List<String> hidden = new ArrayList<>();
         if (pip) {
             write(stubs.resolve("pip/__init__.py"), "");
@@ -109,7 +135,7 @@ class WheelBuilderOfflineTest {
             hidden.add("pip");
         }
         if (setuptools) {
-            write(stubs.resolve("setuptools/__init__.py"), "__version__ = \"80.9.0-stub\"\n");
+            write(stubs.resolve("setuptools/__init__.py"), setuptoolsCheck + "__version__ = \"80.9.0-stub\"\n");
             write(stubs.resolve("setuptools/command/__init__.py"), "");
         } else {
             hidden.add("setuptools");
@@ -203,6 +229,7 @@ class WheelBuilderOfflineTest {
                 Arguments.of("launch", "", "could not run the check"),
                 Arguments.of("utf8", "", "codec can't decode byte"),
                 Arguments.of("timeout", "", "timed out after 60 seconds and printed nothing"),
+                Arguments.of("slow", REPORT, "timed out after 60 seconds and printed"),
                 Arguments.of("nonzero", REPORT, "the check exited 7 and printed"),
                 Arguments.of("nonzero", "probe stopped", "the check exited 7 and printed b'probe stopped'"));
     }
@@ -214,10 +241,13 @@ class WheelBuilderOfflineTest {
         write(stubs.resolve("pip/__init__.py"), "");
         write(stubs.resolve("pip/__main__.py"), PIP_MAIN);
         write(stubs.resolve("sitecustomize.py"), """
-                import os, subprocess, sys
+                import os, subprocess, sys, time
                 run = subprocess.run
+                if os.environ["PROBE_MODE"] == "slow":
+                    elapsed = 0
+                    time.monotonic = lambda: elapsed
                 def answer(args, **kwargs):
-                    if args[:2] == [sys.executable, "-c"]:
+                    if args[:2] in ([sys.executable, "-"], [sys.executable, "-c"]):
                         mode = os.environ["PROBE_MODE"]
                         if mode == "launch":
                             raise OSError("probe unavailable")
@@ -225,6 +255,12 @@ class WheelBuilderOfflineTest {
                             return subprocess.CompletedProcess(args, 0, bytes([255]), b"")
                         if mode == "timeout":
                             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                        if mode == "slow":
+                            global elapsed
+                            if kwargs["timeout"] < 40:
+                                output = os.environ["PROBE_STDOUT"].encode()
+                                raise subprocess.TimeoutExpired(args, kwargs["timeout"], output)
+                            elapsed += 40
                         return subprocess.CompletedProcess(args, 7 if mode == "nonzero" else 0,
                                                            os.environ["PROBE_STDOUT"].encode(), b"")
                     return run(args, **kwargs)
