@@ -27,49 +27,30 @@ API_SPECS_DIR = "api-specs"
 
 BDIST_WHEEL_PROVIDER = "a bdist_wheel provider (setuptools.command.bdist_wheel or wheel)"
 
-# Runs as pip does (sys.executable, the same environment and working
-# directory), so it finds the modules pip's build will import.
+# A pip lookup can change setuptools' distutils finder for the rest of the
+# process. Ask a fresh interpreter about each module, with pip's cwd and env.
 TOOLCHAIN_PROBE = """
-import importlib.util, json, os
+import importlib.util, json, os, sys
 
-def found(name):
-    try:
-        return importlib.util.find_spec(name) is not None
-    except ImportError:  # its parent package is missing
-        return False
+name = sys.argv[1]
+try:
+    present = importlib.util.find_spec(name) is not None
+except ImportError:  # its parent package is missing
+    present = False
 
-modules = {name: found(name) for name in ("pip", "setuptools", "setuptools.command.bdist_wheel", "wheel")}
-setuptools = None
-if modules["setuptools"]:
-    import setuptools as st
-    setuptools = [getattr(st, "__version__", "unknown"), os.path.dirname(st.__file__)]
-print(json.dumps({"modules": modules, "setuptools": setuptools}))
+report = {"modules": {name: present}}
+if name == "setuptools":
+    details = None
+    if present:
+        import setuptools
+        details = [getattr(setuptools, "__version__", "unknown"), os.path.dirname(setuptools.__file__)]
+    report["setuptools"] = details
+print(json.dumps(report))
 """
 
 
-def read_toolchain_report(line):
-    report = json.loads(line)
-    modules = report["modules"]
-    for name in ("pip", "setuptools", "setuptools.command.bdist_wheel", "wheel"):
-        if not isinstance(modules[name], bool):
-            raise ValueError(f"modules.{name} must be a boolean")
-    details = report["setuptools"]
-    if modules["setuptools"]:
-        if not (isinstance(details, list) and len(details) == 2
-                and all(isinstance(value, str) and value for value in details)):
-            raise ValueError("setuptools must give its version and location")
-    elif details is not None:
-        raise ValueError("setuptools must be null when the module is missing")
-    return modules, details
-
-
-def check_offline_toolchain(cwd):
-    """Exits 1 unless this interpreter has what pip needs to build the wheel offline.
-
-    pip runs with --no-build-isolation and --no-index, so pip, setuptools and
-    a bdist_wheel provider (setuptools' own, from 70.1, or the wheel package)
-    must already be installed. Prints the setuptools the wheel builds with.
-    """
+def read_toolchain_report(name, cwd, timeout):
+    """Return the module's presence and, for setuptools, its version and location."""
     def refuse(reason):
         print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: {reason}. "
               "Repair the Python toolchain so the check can report its installed modules, then rerun the build.",
@@ -77,11 +58,12 @@ def check_offline_toolchain(cwd):
         sys.exit(1)
 
     try:
-        probe = subprocess.run([sys.executable, "-c", TOOLCHAIN_PROBE], cwd=cwd, capture_output=True,
-                               stdin=subprocess.DEVNULL, timeout=60)
+        # A script on stdin has a __file__ for older setuptools' pip stack inspection.
+        probe = subprocess.run([sys.executable, "-", name], input=TOOLCHAIN_PROBE.encode(), cwd=cwd,
+                               capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         output = e.stdout or e.stderr
-        refuse(f"the check timed out after {e.timeout} seconds and "
+        refuse("the check timed out after 60 seconds and "
                + (f"printed {output!a}" if output else "printed nothing"))
     except (OSError, subprocess.SubprocessError) as e:
         reason = str(e)
@@ -96,14 +78,46 @@ def check_offline_toolchain(cwd):
     lines = probe.stdout.split(b"\n")
     line = lines[-1] if lines[-1] else lines[-2]
     try:
-        modules, details = read_toolchain_report(line.decode("utf-8"))
+        report = json.loads(line.decode("utf-8"))
+        present = report["modules"][name]
+        if not isinstance(present, bool):
+            raise ValueError(f"modules.{name} must be a boolean")
+        if name != "setuptools":
+            return present, None
+        details = report["setuptools"]
+        if present:
+            if not (isinstance(details, list) and len(details) == 2
+                    and all(isinstance(value, str) and value for value in details)):
+                raise ValueError("setuptools must give its version and location")
+        elif details is not None:
+            raise ValueError("setuptools must be null when the module is missing")
+        return present, details
     except (ValueError, KeyError, TypeError, RecursionError) as e:
         reason = str(e)
         refuse(f"the check printed {line!a} ({reason!a})")
+
+
+def check_offline_toolchain(cwd):
+    """Exits 1 unless this interpreter has what pip needs to build the wheel offline.
+
+    pip runs with --no-build-isolation and --no-index, so pip, setuptools and
+    a bdist_wheel provider (setuptools' own, from 70.1, or the wheel package)
+    must already be installed. Prints the setuptools the wheel builds with.
+    """
+    from time import monotonic
+    deadline = monotonic() + 60
+
+    def probe(name):
+        return read_toolchain_report(name, cwd, max(0, deadline - monotonic()))
+
+    pip, _ = probe("pip")
+    setuptools, details = probe("setuptools")
+    bdist_wheel, _ = probe("setuptools.command.bdist_wheel")
+    wheel, _ = probe("wheel")
     missing = [name for name, present in (
-        ("pip", modules["pip"]),
-        ("setuptools", modules["setuptools"]),
-        (BDIST_WHEEL_PROVIDER, modules["setuptools.command.bdist_wheel"] or modules["wheel"]),
+        ("pip", pip),
+        ("setuptools", setuptools),
+        (BDIST_WHEEL_PROVIDER, bdist_wheel or wheel),
     ) if not present]
     if missing:
         print(f"Error: cannot build the wheel offline: {sys.executable} (Python {platform.python_version()}) "
