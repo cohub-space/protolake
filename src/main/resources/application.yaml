@@ -56,7 +56,7 @@ protolake:
     # Each lake will have its own cache in bazel-* directories
 
   build:
-    bazel-build-options: ${PROTO_LAKE_BAZEL_OPTIONS:--jobs=4 --keep_going}
+    bazel-options: ${PROTO_LAKE_BAZEL_OPTIONS:--jobs=4 --keep_going}
     command-timeout-seconds: ${PROTO_LAKE_TIMEOUT:300}
 
   publish:

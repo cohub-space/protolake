@@ -149,6 +149,15 @@ public class BuildOrchestrator {
                                                    CancellationToken cancellationToken,
                                                    space.cohub.vdp.protolake.cli.BuildProgressListener listener,
                                                    BuildOperationMetadata metadata) throws Exception {
+        return buildTargetSync(lake, target, skipValidation, installLocal, cancellationToken, listener, metadata, false);
+    }
+
+    /** The CLI can opt into a partial Bazel build for this invocation. */
+    public BuildOperationMetadata buildTargetSync(Lake lake, String target,
+                                                   boolean skipValidation, InstallLocalConfig installLocal,
+                                                   CancellationToken cancellationToken,
+                                                   space.cohub.vdp.protolake.cli.BuildProgressListener listener,
+                                                   BuildOperationMetadata metadata, boolean allowPartialBuild) throws Exception {
         String lakeName = LakeUtil.extractLakeId(lake.getName());
         LOG.infof("Starting build for target %s in lake %s (skipValidation=%s, installLocal=%s)",
             target, lakeName, skipValidation, installLocal.getShouldInstall());
@@ -216,7 +225,15 @@ public class BuildOrchestrator {
                 ValidationErrors.newBuilder().addAllErrors(refused).build());
         }
 
-        metadata = bazelBuildRunner.buildTarget(lakeRoot, lakeRelativeTarget, metadata);
+        try {
+            metadata = allowPartialBuild
+                ? bazelBuildRunner.buildTarget(lakeRoot, lakeRelativeTarget, metadata, true)
+                : bazelBuildRunner.buildTarget(lakeRoot, lakeRelativeTarget, metadata);
+        } catch (BazelBuildRunner.TargetBuildException e) {
+            // The gRPC operation takes its error message from the stored phase metadata.
+            listener.onMetadataUpdate(e.metadata);
+            throw e;
+        }
         listener.onMetadataUpdate(metadata);
         listener.onPhaseComplete("Building", true, null);
 

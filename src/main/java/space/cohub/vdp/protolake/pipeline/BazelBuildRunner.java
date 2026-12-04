@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Executes Bazel build commands.
@@ -47,8 +48,10 @@ public class BazelBuildRunner {
     @Inject
     BazelCommand bazelCommand;
 
-    @ConfigProperty(name = "protolake.build.bazel-options", defaultValue = "--jobs=4")
-    String defaultBazelOptions;
+    // Optional: an explicitly empty PROTO_LAKE_BAZEL_OPTIONS resolves to no value, which a required
+    // String refuses (SRCFG00040). Empty means no shared options, as a whitespace-only value does.
+    @ConfigProperty(name = "protolake.build.bazel-options")
+    Optional<String> defaultBazelOptions = Optional.empty();
 
     // Allowed values for PROTOLAKE_BAZEL_CONFIG env var.
     // Each value maps to a --config=<name> flag in Bazel, which selects
@@ -100,6 +103,11 @@ public class BazelBuildRunner {
      * @return Updated metadata with build results
      */
     public BuildOperationMetadata buildTarget(Path lakeRoot, String target, BuildOperationMetadata metadata) throws IOException {
+        return buildTarget(lakeRoot, target, metadata, false);
+    }
+
+    BuildOperationMetadata buildTarget(Path lakeRoot, String target, BuildOperationMetadata metadata,
+                                       boolean allowPartialBuild) throws IOException {
         // Initialize build phase status
         PhaseStatus.Builder buildStatus = PhaseStatus.newBuilder()
             .setStatus(PhaseStatus.Status.RUNNING)
@@ -138,7 +146,7 @@ public class BazelBuildRunner {
                 .build();
 
             try {
-                String targetLog = runBazelBuild(lakeRoot, bazelTarget, actionEnvs);
+                String targetLog = runBazelBuild(lakeRoot, bazelTarget, actionEnvs, allowPartialBuild);
 
                 targetInfo = targetInfo.toBuilder()
                     .setStatus(TargetBuildInfo.Status.BUILT)
@@ -159,7 +167,7 @@ public class BazelBuildRunner {
                         .build())
                     .setErrorMessage(e.getMessage())
                     .build();
-                targetBuilds.put(bazelTarget, targetInfo);
+                metadata = metadata.toBuilder().putTargetBuilds(bazelTarget, targetInfo).build();
                 throw e;
             }
 
@@ -185,16 +193,25 @@ public class BazelBuildRunner {
                 .setEndTime(Timestamp.newBuilder()
                     .setSeconds(Instant.now().getEpochSecond())
                     .build())
-                .setErrorMessage("Build failed: " + e.getMessage())
+                .setErrorMessage(e.getMessage() == null ? "Build failed" : e.getMessage())
                 .addAllLogLines(logs);
 
-            metadata.toBuilder()
+            BuildOperationMetadata failed = metadata.toBuilder()
                 .setPhaseStatuses(metadata.getPhaseStatuses().toBuilder()
                     .setBuild(buildStatus.build())
                     .build())
                 .build();
 
-            throw new IOException("Build failed", e);
+            throw new TargetBuildException(failed, e);
+        }
+    }
+
+    static class TargetBuildException extends IOException {
+        final BuildOperationMetadata metadata;
+
+        TargetBuildException(BuildOperationMetadata metadata, Exception cause) {
+            super(metadata.getPhaseStatuses().getBuild().getErrorMessage(), cause);
+            this.metadata = metadata;
         }
     }
 
@@ -500,35 +517,89 @@ public class BazelBuildRunner {
         return "//" + targetPath + "/...";
     }
 
-    /**
-     * Runs bazel build for a specific target and returns output logs.
-     * Tolerates partial build success when --keep_going is used.
-     */
-    private String runBazelBuild(Path lakeRoot, String bazelTarget, Map<String, String> actionEnvs) throws IOException {
+    private String runBazelBuild(Path lakeRoot, String bazelTarget, Map<String, String> actionEnvs,
+                                 boolean allowPartialBuild) throws IOException {
         List<String> args = buildBazelArgs("build", bazelTarget, lakeRoot, actionEnvs);
-
         BazelCommand.CommandResult result = bazelCommand.runWithResult(lakeRoot, args.toArray(new String[0]));
-
-        if (result.isSuccess()) {
+        List<String> warnings = checkBuildResult(bazelTarget, result.exitCode, result.output, allowPartialBuild);
+        if (warnings.isEmpty()) {
             LOG.infof("Successfully built target: %s", bazelTarget);
-            return result.output;
+        } else {
+            warnings.forEach(LOG::warn);
+        }
+        return result.output;
+    }
+
+    private static final int MAX_ERROR_LINES = 5;
+    private static final Pattern ERROR_PREFIX = Pattern.compile("(?:\\(\\d{2}:\\d{2}:\\d{2}\\) )?ERROR: ");
+    private static final Pattern COLOR = Pattern.compile("\u001b\\[[0-9;]*m");
+
+    // Bazel 8.5.1's four ProcessPackageDirectory.reportErrorAndReturn call sites supply these
+    // prefixes, including FileSymlinkInfiniteExpansionException's message. No flag, exit code or
+    // structured build event identifies a skip, so we match Bazel's piped console with or without
+    // timestamps and colour. Reworded lines, new skip sites, cursor control (--curses=yes) or
+    // suppressed ERROR events (--ui_event_filters=-error) can let a skip through.
+    private static final Pattern SKIPPED_PACKAGE = Pattern.compile(
+        "(?:Failed to get information about path|Failed to load package|Failed to list directory contents"
+            + "|Infinite symlink expansion), for (.+?), skipping: (.+)", Pattern.DOTALL);
+
+    static List<String> checkBuildResult(String target, int exitCode, String output, boolean allowPartialBuild)
+            throws IOException {
+        boolean partialExit = exitCode != 0
+            && (output.contains("Build succeeded for") || output.contains("command succeeded"));
+        boolean refuseExit = exitCode != 0 && !(allowPartialBuild && partialExit);
+        List<String> errors = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        int errorCount = 0;
+        for (var lines = output.lines().iterator(); lines.hasNext();) {
+            String line = lines.next();
+            if (line.indexOf('\u001b') >= 0) {
+                line = COLOR.matcher(line).replaceAll("");
+            }
+            var prefix = ERROR_PREFIX.matcher(line);
+            if (!prefix.lookingAt()) {
+                continue;
+            }
+            if (refuseExit && ++errorCount <= MAX_ERROR_LINES) {
+                errors.add(line);
+            }
+            var skip = SKIPPED_PACKAGE.matcher(line).region(prefix.end(), line.length());
+            if (skip.matches()) {
+                skipped.add(skip.group(1) + ": " + skip.group(2));
+            }
         }
 
-        // With --keep_going, Bazel returns non-zero even when most targets succeed.
-        // Check if this is a partial success (some targets built).
-        // Bazel uses different messages depending on the failure mode:
-        // - "Build succeeded for" when some targets fail but others succeed
-        // - "command succeeded, but there were errors parsing the target pattern" when
-        //   all targets build but some packages couldn't be loaded (e.g. //... expansion)
-        if (result.output.contains("Build succeeded for") ||
-            result.output.contains("command succeeded")) {
-            LOG.warnf("Partial build success for target %s (exit code %d). Some targets failed but build continued with --keep_going.",
-                bazelTarget, result.exitCode);
-            return result.output;
+        String skipMessage = "Bazel skipped packages for target " + target + ":\n" + String.join("\n", skipped);
+        if (refuseExit || (!allowPartialBuild && !skipped.isEmpty())) {
+            List<String> message = new ArrayList<>();
+            message.add("Bazel build of " + target + " exited with code " + exitCode + ".");
+            message.addAll(errors);
+            if (errorCount > MAX_ERROR_LINES) {
+                message.add("Additional Bazel ERROR lines omitted: " + (errorCount - MAX_ERROR_LINES));
+            }
+            if (!skipped.isEmpty()) {
+                message.add(skipMessage);
+            }
+            if (exitCode != 0 && !partialExit) {
+                message.add("Fix the Bazel failure and retry. Bazel did not report partial success, "
+                    + "so the CLI option --allow-partial-build does not apply.");
+            } else {
+                message.add("Fix the problem Bazel reported and run the build again. To accept this partial "
+                    + "result on the CLI, rerun the same protolakew build or protolakew publish command "
+                    + "with --allow-partial-build added. gRPC builds have no such option.");
+            }
+            throw new IOException(String.join("\n", message), new IOException(output));
         }
 
-        throw new IOException("Bazel build failed for target " + bazelTarget +
-            " with exit code " + result.exitCode + "\n" + result.output);
+        List<String> warnings = new ArrayList<>();
+        if (partialExit) {
+            warnings.add("Partial build success for target %s (exit code %d). ".formatted(target, exitCode)
+                + "Some targets failed but build continued with --keep_going.");
+        }
+        if (!skipped.isEmpty()) {
+            warnings.add(skipMessage);
+        }
+        return warnings;
     }
 
     /**
@@ -555,18 +626,16 @@ public class BazelBuildRunner {
 
     /**
      * The options every build of a lake passes, before its target patterns: the
-     * default options, the PROTOLAKE_BAZEL_CONFIG profile and the version
+     * configured options, the PROTOLAKE_BAZEL_CONFIG profile and the version
      * action_envs. Builds that agree on them share Bazel's analysis cache;
      * {@code --action_env} is part of the configuration, so a build without the
      * main build's values would discard it.
      */
     private List<String> sharedOptions(Map<String, String> actionEnvs) {
         List<String> args = new ArrayList<>();
-        if (defaultBazelOptions != null && !defaultBazelOptions.isEmpty()) {
-            for (String option : defaultBazelOptions.split(" ")) {
-                if (!option.trim().isEmpty()) {
-                    args.add(option.trim());
-                }
+        for (String option : defaultBazelOptions.orElse("").split(" ")) {
+            if (!option.trim().isEmpty()) {
+                args.add(option.trim());
             }
         }
 
