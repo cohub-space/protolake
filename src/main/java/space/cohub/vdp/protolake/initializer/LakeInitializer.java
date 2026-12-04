@@ -86,6 +86,7 @@ public class LakeInitializer {
     /**
      * Returns the initialized lake, including its requested prefix.
      * @throws CreationConflict if an existing entry blocks creation
+     * @throws ReservationConflict if lake.yaml appears after the destination check
      * @throws IOException if creation fails, with the rollback account when creation has started
      */
     public Lake initializeLake(String name, String displayName, String description,
@@ -126,7 +127,15 @@ public class LakeInitializer {
         try {
             creation.ensureDirectory(lakePath);
             // Two callers can pass preflight together. Only one can reserve lake.yaml.
-            creation.reserve("lake.yaml");
+            beforeLakeReservation(lakePath);
+            try {
+                creation.reserve("lake.yaml");
+            } catch (FileAlreadyExistsException e) {
+                StringBuilder account = new StringBuilder("Cannot reserve ").append(e.getFile())
+                        .append(" because it already exists.");
+                creation.rollback(account, this::deleteCreatedEntry);
+                throw new ReservationConflict(account.toString(), e);
+            }
             generateLakeYaml(lake);
             for (String directory : CREATION_DIRECTORIES) {
                 creation.ensureDirectory(lakePath.resolve(directory));
@@ -149,6 +158,8 @@ public class LakeInitializer {
             gitCommand.commit(lakePath, "Initialize ProtoLake: " + name);
             LOG.infof("Successfully initialized lake: %s at %s", name, lakePath);
             return lake;
+        } catch (ReservationConflict e) {
+            throw e;
         } catch (Exception e) {
             LOG.errorf(e, "Failed to initialize lake: %s", name);
             StringBuilder account = new StringBuilder("Failed to initialize lake: ").append(e.getMessage());
@@ -156,7 +167,20 @@ public class LakeInitializer {
                 account.append("\nCleanup failed: ").append(cleanup.getMessage());
             }
             creation.rollback(account, this::deleteCreatedEntry);
+            creation.appendRetryAdvice(account);
             throw new IOException(account.toString(), e);
+        }
+    }
+
+    void beforeLakeReservation(Path lake) throws IOException {
+    }
+
+    /** Another creation may have reserved lake.yaml after preflight. */
+    public static final class ReservationConflict extends IOException {
+        private ReservationConflict(String account, FileAlreadyExistsException cause) {
+            super(account + "\nAnother creation may be running in this folder. Wait for it to finish."
+                    + " If it succeeded, use that lake."
+                    + " If it failed, follow its account for any remaining entries, then retry creation.", cause);
         }
     }
 
@@ -441,6 +465,9 @@ public class LakeInitializer {
             if (!unrecorded.isEmpty()) {
                 account.append("\nKept entries not recorded as created by this run: ").append(unrecorded);
             }
+        }
+
+        void appendRetryAdvice(StringBuilder account) {
             account.append("\nCorrect the cause above. ");
             try {
                 checkDestination();

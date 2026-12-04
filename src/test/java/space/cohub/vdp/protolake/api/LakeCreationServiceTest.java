@@ -15,6 +15,7 @@ import protolake.v1.CreateLakeRequest;
 import protolake.v1.DeleteLakeRequest;
 import protolake.v1.Lake;
 import space.cohub.vdp.protolake.initializer.WorkspaceInitializer;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.storage.StorageService;
 import space.cohub.vdp.protolake.util.buf.BufCommand;
 
@@ -177,6 +178,32 @@ class LakeCreationServiceTest {
         assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
         assertThat(status.getDescription()).isEqualTo("Failed to create lake: " + refusal);
         assertThat(dir.resolve("lake.yaml")).doesNotExist();
+    }
+
+    @Test
+    void lostReservationIsAPrecondition() throws IOException {
+        Lake lake = Lake.newBuilder().setName("lakes/demo").setLakePrefix(base.toString()).build();
+        Path dir = Files.createDirectory(base.resolve("demo"));
+        Path marker = dir.resolve("lake.yaml");
+        Files.writeString(dir.resolve("buf.yaml"), "version: v1\n");
+        // The destination check has inspected the output names when it asks for the module roots.
+        try (var modules = org.mockito.Mockito.mockStatic(BufLock.class)) {
+            modules.when(() -> BufLock.firstLockModuleRoots(dir)).thenAnswer(call -> {
+                Files.writeString(marker, "other creation");
+                return List.of(dir);
+            });
+            Reply<Lake> reply = new Reply<>();
+            service.createLake(CreateLakeRequest.newBuilder().setLake(lake).build(), reply);
+            assertThat(reply.status().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+            assertThat(reply.status().getDescription())
+                    .startsWith("Failed to create lake: Cannot reserve " + marker + " because it already exists.\nRemoved: []")
+                    .contains("Kept entries not recorded as created by this run: [", marker.toString())
+                    .endsWith("Another creation may be running in this folder. Wait for it to finish."
+                            + " If it succeeded, use that lake."
+                            + " If it failed, follow its account for any remaining entries, then retry creation.")
+                    .doesNotContain("Move", "clear", "delete");
+            assertThat(Files.readString(marker)).isEqualTo("other creation");
+        }
     }
 
     @Test

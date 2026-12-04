@@ -91,6 +91,7 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             Status status = switch (e) {
                 case io.grpc.StatusException refusal -> refusal.getStatus();
                 case LakeInitializer.InvalidLakeName refusal -> Status.INVALID_ARGUMENT;
+                case LakeInitializer.ReservationConflict refusal -> Status.FAILED_PRECONDITION;
                 case BufLock.FirstLockRefusal refusal -> Status.FAILED_PRECONDITION;
                 default -> Status.INTERNAL;
             };
