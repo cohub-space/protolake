@@ -113,7 +113,9 @@ class WorkspaceInitializerMavenLockTest {
             assertThat(warnings.toString(StandardCharsets.UTF_8).lines().toList()).containsExactly(
                     "Lake demo: its Maven artifacts resolve without hashes because protolake could not confirm that "
                             + "maven_install.json in the lake root is a regular file. "
-                            + "Run ./protolakew pin and commit the lock changes it lists.");
+                            + "Move aside any entry blocking that path. "
+                            + "If a buf module has no .proto file, add one first (create-bundle adds one in a new lake). "
+                            + "Then run ./protolakew pin from the lake root and commit the lock changes it lists.");
         }
     }
 
