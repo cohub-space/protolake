@@ -72,6 +72,8 @@ including `.git` and `protolake_init_input.proto` in each module root where
 init places a temporary proto. It lists these conflicts even if the file is yours.
 Move the named entries aside and create again, or copy your sources and
 `buf.yaml`, if present, into an empty lake folder and create there.
+Init stages the entire lake folder for its first commit. Move anything you
+want to keep out of that commit outside the folder before running init.
 
 Run one creation at a time per lake folder. If `lake.yaml` appears after init
 checks the folder, another creation may be running. Wait for it to finish.
@@ -85,14 +87,17 @@ kept the files can also leave conflicts. After deletion, move the named entries
 aside on disk before calling `CreateLake` again. To remove the whole folder
 through the API, set `delete_filesystem=true` while the lake is still registered.
 
-**The locks.** Run `./protolakew pin` from the lake root to refresh
+**The locks.** Before pinning, make sure each buf module includes a `.proto` file.
+In a new lake, quick start step 2 creates one.
+Run `./protolakew pin` from the lake root to refresh
 `buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
 each `buf.yaml` dep resolves to. `init` writes the first lock. Validation
 (on `build`, `publish` and `validate`) uses it as written. If the root
 `buf.yaml` declares dependencies and the lake has no `buf.lock`, validation
 asks you to run `./protolakew pin` and commit the lock changes. With a regular
 lock file, buf checks that it pins every declared dependency, even an unused
-one. This check requires buf 1.70 or later. The image carries 1.72.0.
+one. This check requires buf 1.70 or later. See `BUF_VERSION` in the
+[Dockerfile](Dockerfile) for the image's version.
 Running protolake outside the image with an older buf lacks this check.
 Buf decides how to handle a non-regular `buf.lock`.
 Validation stops on a failed buf command and reports its diagnostic. If a

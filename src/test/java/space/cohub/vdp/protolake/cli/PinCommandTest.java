@@ -55,9 +55,9 @@ import static org.mockito.Mockito.when;
  * {@code protolake pin} renders the workspace, rewrites {@code buf.lock} with
  * buf dep update, runs {@code bazel run @maven//:pin} with
  * {@code REPIN=1} in the lake root and reads {@code maven_install.json} back,
- * then renders again; a failure at any step before that render exits 1 and
- * leaves both locks as they were. Plain JUnit: hand-written fakes stand in for
- * the injected beans and external commands.
+ * then renders again. A failure during pinning before that render reports the
+ * result of restoring each lock and exits 1. Plain JUnit: hand-written fakes
+ * stand in for the injected beans and external commands.
  */
 class PinCommandTest {
 
