@@ -41,7 +41,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * sitecustomize there hides a missing one, in the builder and in the children
  * it starts. One case installs a finder whose pip lookup disables local
  * distutils for subsequent setuptools imports. The stub pip records its arguments
- * and writes a wheel. Skipped when python3 is not on the PATH.
+ * and writes a wheel. The stubs refuse by raising, never with {@code assert}:
+ * the caller's PYTHONOPTIMIZE reaches the builder and its children and would
+ * remove it. Skipped when python3 is not on the PATH.
  */
 class WheelBuilderOfflineTest {
 
@@ -113,7 +115,8 @@ class WheelBuilderOfflineTest {
                     local_distutils = True
                     def find_spec(self, fullname, path, target=None):
                         if fullname == "pip":
-                            assert "setuptools" not in sys.modules, "pip lookup inherited a setuptools import"
+                            if "setuptools" in sys.modules:
+                                raise AssertionError("pip lookup inherited a setuptools import")
                             # setuptools 58 reads each frame's __file__ when checking for a build script.
                             if any(frame.f_globals["__file__"].endswith("setup.py")
                                    for frame, _ in traceback.walk_stack(None)):
@@ -125,7 +128,8 @@ class WheelBuilderOfflineTest {
                 """, """
                 import sys
                 finder = sys.modules["sitecustomize"].distutils_finder
-                assert finder in sys.meta_path and finder.local_distutils, "expected setuptools' local distutils"
+                if finder not in sys.meta_path or not finder.local_distutils:
+                    raise AssertionError("expected setuptools' local distutils")
                 """);
     }
 
@@ -238,7 +242,9 @@ class WheelBuilderOfflineTest {
                 Arguments.of("slow", REPORT, "timed out after 60 seconds and printed"),
                 // Three 20-second answers leave the fourth probe with no time.
                 Arguments.of("spent-budget", REPORT, "timed out after 60 seconds and printed"),
-                // Quarter seconds let each later probe check a fractional timeout with exact equality.
+                // 20225/1024 s per answer leaves each later offer exact in binary and on no quarter, hundredth or
+                // thousandth of a second: a time left rounded to a quarter second (nearest, up or down), to a
+                // hundredth (nearest or up) or to a thousandth (nearest) fails the stub's equality check.
                 Arguments.of("fractional-budget", REPORT, "timed out after 60 seconds and printed"),
                 Arguments.of("nonzero", REPORT, "the check exited 7 and printed"),
                 Arguments.of("nonzero", "probe stopped", "the check exited 7 and printed b'probe stopped'"));
@@ -254,7 +260,7 @@ class WheelBuilderOfflineTest {
                 import os, subprocess, sys, time
                 run = subprocess.run
                 mode = os.environ["PROBE_MODE"]
-                seconds_per_answer = {"slow": 40, "spent-budget": 20, "fractional-budget": 19.75}.get(mode)
+                seconds_per_answer = {"slow": 40, "spent-budget": 20, "fractional-budget": 20225 / 1024}.get(mode)
                 if seconds_per_answer is not None:
                     elapsed = 0
                     time.monotonic = lambda: elapsed
