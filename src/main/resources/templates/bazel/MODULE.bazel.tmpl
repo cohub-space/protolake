@@ -83,6 +83,7 @@ go_sdk.download(version = "1.25.7")
 
 # Configure Python toolchain
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+# The wheel step builds with this toolchain's own setuptools (pip --no-build-isolation --no-index).
 python.toolchain(
     python_version = "3.11",
 )
@@ -103,6 +104,11 @@ maven.install(
     repositories = [
         "https://repo1.maven.org/maven2",
     ],
+{#if maven_lock_file}
+    lock_file = "//:maven_install.json",
+    fail_if_repin_required = True,
+    repin_instructions = " ./protolakew pin\nfrom the lake root, then commit the lock changes listed by pin.\n",
+{/if}
 )
 use_repo(maven, "maven")
 

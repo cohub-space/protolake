@@ -8,11 +8,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The breaking check against the real buf: a removed field is reported
@@ -48,17 +46,19 @@ class BufCommandBreakingTest {
 
     @Test
     void aRemovedFieldIsReportedAgainstThePreviousCommitByRef() throws IOException {
-        List<String> findings = buf.breaking(lake, ".git#ref=HEAD~1");
-        assertThat(findings).anySatisfy(line -> assertThat(line).contains("label"));
+        BufCommand.BufResult result = buf.breaking(lake, ".git#ref=HEAD~1");
+        assertThat(result.exitCode()).isIn(1, 100);
+        assertThat(result.stdout()).anySatisfy(line -> assertThat(line).contains("label"));
     }
 
     @Test
-    void anUnresolvableBaselineIsAnError_neverClean() {
+    void anUnresolvableBaselineIsAnError_neverClean() throws IOException {
         // branch= takes a branch name; HEAD~1 is not one, and buf exits 1
         // with nothing on stdout — the old runner read that as no findings.
-        assertThatThrownBy(() -> buf.breaking(lake, ".git#branch=HEAD~1"))
-            .isInstanceOf(IOException.class)
-            .hasMessageContaining("could not compare");
+        BufCommand.BufResult result = buf.breaking(lake, ".git#branch=HEAD~1");
+        assertThat(result.exitCode()).isEqualTo(1);
+        assertThat(result.stdout()).isEmpty();
+        assertThat(result.stderr()).anySatisfy(line -> assertThat(line).startsWith("Failure: "));
     }
 
     private void git(String... args) throws Exception {

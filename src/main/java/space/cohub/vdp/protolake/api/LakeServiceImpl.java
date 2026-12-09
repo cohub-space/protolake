@@ -8,6 +8,7 @@ import io.quarkus.grpc.GrpcService;
 import space.cohub.vdp.protolake.initializer.LakeInitializer;
 import space.cohub.vdp.protolake.operation.CancellationToken;
 import space.cohub.vdp.protolake.operation.InMemoryOperationManager;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.pipeline.BuildOrchestrator;
 import space.cohub.vdp.protolake.storage.StorageService;
 import space.cohub.vdp.protolake.util.BundleUtil;
@@ -55,7 +56,7 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             if (request.getLake().getName().isEmpty()) {
                 throw Status.INVALID_ARGUMENT
                     .withDescription("Lake name is required")
-                    .asRuntimeException();
+                    .asException();
             }
 
             String lakeId = LakeUtil.extractLakeId(request.getLake().getName());
@@ -64,7 +65,7 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             if (existing.isPresent()) {
                 throw Status.ALREADY_EXISTS
                     .withDescription("Lake already exists: " + lakeId)
-                    .asRuntimeException();
+                    .asException();
             }
 
             protolake.v1.Lake lake = lakeInitializer.initializeLake(
@@ -80,10 +81,22 @@ public class LakeServiceImpl extends LakeServiceGrpc.LakeServiceImplBase {
             responseObserver.onNext(lake);
             responseObserver.onCompleted();
 
+        } catch (LakeInitializer.CreationConflict e) {
+            responseObserver.onError(Status.FAILED_PRECONDITION.withDescription(e.getMessage()
+                    + " While the lake is registered, DeleteLake with delete_filesystem=true can remove its whole folder."
+                    + " After a deletion that kept files, clear the named entries on disk and call CreateLake again.")
+                    .withCause(e).asRuntimeException());
         } catch (Exception e) {
             LOG.errorf(e, "Failed to create lake: %s", request.getLake().getName());
+            Status status = switch (e) {
+                case io.grpc.StatusException refusal -> refusal.getStatus();
+                case LakeInitializer.InvalidLakeName refusal -> Status.INVALID_ARGUMENT;
+                case LakeInitializer.ReservationConflict refusal -> Status.FAILED_PRECONDITION;
+                case BufLock.FirstLockRefusal refusal -> Status.FAILED_PRECONDITION;
+                default -> Status.INTERNAL;
+            };
             responseObserver.onError(
-                Status.INTERNAL
+                status
                     .withDescription("Failed to create lake: " + e.getMessage())
                     .withCause(e)
                     .asRuntimeException()

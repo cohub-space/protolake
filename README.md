@@ -12,12 +12,13 @@ For deeper architecture and design rationale see the
 
 ## Quick start
 
-Prereqs: Docker, git.
+Start with Docker and Git installed. The image needs write access to
+the mounted lake folder and access to the dependency registries.
 
 ```bash
-# 1. Initialize a new lake (docker-direct, since `protolakew` doesn't exist yet).
+# 1. Initialize the lake using Docker.
 mkdir my-lake && cd my-lake
-docker run --rm -v "$(pwd):/proto-lake" \
+docker run --rm -v "$(pwd):/proto-lake/my-lake" \
   -e PROTO_LAKE_BASE_PATH=/proto-lake \
   ghcr.io/cohub-space/protolake:latest \
   init --name my-lake \
@@ -25,24 +26,25 @@ docker run --rm -v "$(pwd):/proto-lake" \
        --python-package-prefix example_proto \
        --js-package-scope @example
 
-# 2. Create a bundle inside the lake.
-./protolakew create-bundle --name my-service \
+# 2. Create a bundle with the wrapper that init wrote here.
+./protolakew create-bundle --name my_service \
   --java-artifact-id my-service-proto \
   --python-package-name example_my_service_proto \
   --js-package-name @example/my-service-proto
 
-# 3. Add your protos under my-service/v1/, then build.
+# 3. Add your protos alongside my_service/example.proto, then build.
 ./protolakew build
 
-# 4. Install to local registries (~/.m2, ~/.cache/pip, npm link).
-./protolakew publish
+# 4. Make the host Maven store available to the wrapper, then publish locally.
+mkdir -p "$HOME/.m2"
+NPM_PUBLISH_MODE=file ./protolakew publish
 ```
 
-After step 4, the published artifacts are usable by local builds:
+Step 4 publishes the artifacts to these local stores.
+
 - Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>/`
-- Python: `~/.cache/pip/simple/example_my_service_proto/`
-- JavaScript/TypeScript: `~/.proto-lake/npm-packages/` (or `npm link`ed
-  if you passed `--js-target <project>`)
+- Python: `~/.cache/pip/simple/example-my-service-proto/`
+- JavaScript/TypeScript: `~/.proto-lake/npm-packages/`
 
 ## Daily commands
 
@@ -56,11 +58,70 @@ with the right mounts and env. Common commands:
 | `protolakew build --install-local` | Build + publish to local registries. |
 | `protolakew publish [--bundle PATH]` | Build + publish for one bundle (path-form, e.g. `cohub/vdp`) or the whole lake. Used by tag-driven CI. |
 | `protolakew validate` | Run buf lint / breaking checks without a build. CI gate. |
+| `protolakew pin` | Pin the lake's buf deps in `buf.lock`, resolved from their registry (buf.build for the defaults), and its Maven artifacts in `maven_install.json`, resolved from Maven Central. Commit the changes listed by `pin`. |
 | `protolakew create-bundle --name X` | Scaffold a new bundle under the lake. |
 | `protolakew dep show <bundle>` | Print the dependency snippet (Maven/Gradle/npm) for consumers. |
 
 Add `--pull always` for CI to ensure the latest image; `--js-target
 <path>` (repeatable) to npm-workspace-install into a frontend project.
+
+Run `init` with an empty lake folder, or bring your proto sources and
+`buf.yaml`. Init keeps that configuration and writes the first lock. Before
+writing, it refuses the folder if an entry it would write already exists,
+including `.git` and `protolake_init_input.proto` in each module root where
+init places a temporary proto. It lists these conflicts even if the file is yours.
+Move the named entries aside and create again, or copy your sources and
+`buf.yaml`, if present, into an empty lake folder and create there.
+Init stages the entire lake folder for its first commit. Move anything you
+want to keep out of that commit outside the folder before running init.
+
+Run one creation at a time per lake folder. If `lake.yaml` appears after init
+checks the folder, another creation may be running. Wait for it to finish.
+If it succeeded, use that lake. If it failed, follow its account for any
+remaining entries, then retry creation.
+
+An interrupted init can leave the temporary proto and other listed entries.
+After a failed init, correct the reported cause. If the account names entries
+to move aside, move those before retrying in place. An API `DeleteLake` that
+kept the files can also leave conflicts. After deletion, move the named entries
+aside on disk before calling `CreateLake` again. To remove the whole folder
+through the API, set `delete_filesystem=true` while the lake is still registered.
+
+**The locks.** Before pinning, make sure each buf module includes a `.proto` file.
+In a new lake, quick start step 2 creates one.
+Run `./protolakew pin` from the lake root to refresh
+`buf.lock` and `maven_install.json`. Commit the changes it lists. `buf.lock` pins the commit
+each `buf.yaml` dep resolves to. `init` writes the first lock. Validation
+(on `build`, `publish` and `validate`) uses it as written. If the root
+`buf.yaml` declares dependencies and the lake has no `buf.lock`, validation
+asks you to run `./protolakew pin` and commit the lock changes. With a regular
+lock file, buf checks that it pins every declared dependency, even an unused
+one. This check requires buf 1.70 or later. See `BUF_VERSION` in the
+[Dockerfile](Dockerfile) for the image's version.
+Running protolake outside the image with an older buf lacks this check.
+Buf decides how to handle a non-regular `buf.lock`.
+Validation stops on a failed buf command and reports its diagnostic. If a
+working-tree `Failure:` line names `buf.lock`, the wrapper's pin command
+follows the diagnostic.
+
+A lock failure during the breaking check can come from the baseline commit.
+The error identifies that commit. Its lock must pin every dependency declared
+there. When the baseline is `HEAD~1`, make a new commit after committing
+the corrected lock so the corrected commit becomes the baseline. When the
+baseline is the merge base with `origin/main`, the change that corrects the
+lock still fails this check against the old merge base until it lands on
+`main` at `origin`. Run `git fetch origin`, then `git rebase origin/main`.
+
+If `maven_install.json` resolves to a regular file without leaving the lake or
+following an absolute link, `MODULE.bazel` names it as rules_jvm_external's lock,
+and builds check each download from the lake's `@maven` repository against
+its recorded SHA-256.
+Without that lock, those artifacts resolve without hashes and each build
+logs a warning. An empty lock, which an interrupted `pin` can leave, pins
+nothing yet, and each build logs a warning that names `./protolakew pin`.
+When the lake's Maven inputs change (a `lake.yaml` version, or a protolake
+image that moves them), the build fails and names `./protolakew pin`. Run
+it again and commit the changes it lists.
 
 ## Publishing to a remote registry
 

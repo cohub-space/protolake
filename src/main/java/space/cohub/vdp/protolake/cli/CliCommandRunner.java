@@ -27,6 +27,9 @@ public class CliCommandRunner {
     ValidateCommand validateCommand;
 
     @Inject
+    PinCommand pinCommand;
+
+    @Inject
     DepCommand depCommand;
 
     @Inject
@@ -42,6 +45,7 @@ public class CliCommandRunner {
                 .addSubcommand("build", buildCommand)
                 .addSubcommand("publish", publishCommand)
                 .addSubcommand("validate", validateCommand)
+                .addSubcommand("pin", pinCommand)
                 .addSubcommand("dep", depCli);
 
         return cli.execute(args);

@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,7 +44,7 @@ class BufCommandRelativeGitConfigTest {
         // The stand-in does run when nothing is relative, so the test above is not vacuous.
         BufCommand buf = standInBuf(Map.of("HOME", tmp.resolve("home").toString()));
 
-        assertThat(buf.breaking(tmp, ".git#ref=HEAD~1")).isEmpty();
+        assertThat(buf.breaking(tmp, ".git#ref=HEAD~1")).isEqualTo(new BufCommand.BufResult(0, List.of(), List.of()));
         assertThat(tmp.resolve("buf-ran")).exists();
     }
 

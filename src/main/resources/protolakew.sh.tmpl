@@ -12,6 +12,11 @@
 #                              Required by tag-driven release workflows that
 #                              publish only the bundle whose tag fired.
 #     validate                 Lint / validate without building
+#     pin                      Pin the lake's buf deps in buf.lock (resolves from
+#                              their registry, buf.build for the defaults) and its
+#                              Maven artifacts in maven_install.json (resolves
+#                              from Maven Central). Commit the changes pin lists.
+#                              Run again when a build reports that a lock in the working tree needs refreshing.
 #     create-bundle            Scaffold a new bundle directory
 #
 #   Docker flags:

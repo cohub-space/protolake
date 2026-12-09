@@ -761,27 +761,40 @@ else
 fi
 
 # ============================================================================
-# Phase 7.8: buf validation resolves the cohub options the lake imports
+# Phase 7.8: buf validation builds against the committed buf.lock and resolves
+# the cohub options the lake imports
 # ============================================================================
 
 echo ""
-echo "Phase 7.8: buf validation resolves the cohub options the lake imports..."
+echo "Phase 7.8: buf validation builds against the committed buf.lock and resolves the cohub options..."
 
 if [ "$BUILD_SUCCEEDED" = true ]; then
-    # The first validation resolves buf's deps in its copy of the lake and
-    # writes buf.lock back, as it does for every lake; its breaking check has no
-    # usable baseline yet, so only the lock file is checked.
-    (cd "$LAKE_DIR" && ./protolakew --local-root "$LOCAL_ROOT" validate) > "${ABS_OUTPUT_DIR}/validate-first.log" 2>&1
-    check_file "$LAKE_DIR/buf.lock" "validation writes buf.lock back into the lake"
-    # A history the breaking check can compare: the fixtures and buf.lock, then a
-    # change that breaks nothing, so the baseline (HEAD~1, as the lake has no
-    # origin/main) also imports the cohub options.
     lake_git() {
         git -C "$LAKE_DIR" -c user.name=e2e -c user.email=e2e@example.com \
             -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
     }
-    if lake_git add --all -- api_demo company_a company_b rest_demo buf.lock \
-        && lake_git commit -q -m "test: the fixture protos and buf.lock" \
+    # init pinned buf.yaml's deps with one buf dep update and committed the lock;
+    # validation reads it as written and never rewrites it.
+    INIT_COMMIT=$(lake_git rev-list --max-parents=0 HEAD 2>/dev/null)
+    if [ -n "$INIT_COMMIT" ] && lake_git cat-file -e "$INIT_COMMIT:buf.lock" 2>/dev/null; then
+        pass "the lake's first commit holds the buf.lock init wrote"
+    else
+        fail "the lake's first commit holds no buf.lock"
+    fi
+    LOCK_BEFORE=$(lake_git hash-object buf.lock 2>/dev/null)
+    # The first validation's breaking check has no usable baseline yet, so only
+    # the lock file is checked.
+    (cd "$LAKE_DIR" && ./protolakew --local-root "$LOCAL_ROOT" validate) > "${ABS_OUTPUT_DIR}/validate-first.log" 2>&1
+    if [ -n "$LOCK_BEFORE" ] && [ "$(lake_git hash-object buf.lock 2>/dev/null)" = "$LOCK_BEFORE" ]; then
+        pass "validation leaves buf.lock as it was"
+    else
+        fail "validation changed or removed buf.lock; see ${ABS_OUTPUT_DIR}/validate-first.log"
+    fi
+    # A history the breaking check can compare: the fixtures, then a change that
+    # breaks nothing, so the baseline (HEAD~1, as the lake has no origin/main)
+    # also imports the cohub options.
+    if lake_git add --all -- api_demo company_a company_b rest_demo \
+        && lake_git commit -q -m "test: the fixture protos" \
         && printf '\n// A comment, which breaks nothing.\n' >> "$LAKE_DIR/rest_demo/v1/notes.proto" \
         && lake_git commit -q -m "test: a change that breaks nothing" -- rest_demo/v1/notes.proto; then
         pass "the lake commits its protos, then a change that breaks nothing"
@@ -821,6 +834,36 @@ if [ "$BUILD_SUCCEEDED" = true ]; then
     fi
     cp fixtures/test-protos/api_demo/v1/things.proto "$LAKE_THINGS"
     lake_git commit -q -m "test: import the cohub options again" -- api_demo/v1/things.proto
+    # Exercise the image with the registry unreachable. A missing pin must fail at buf build.
+    BUF_YAML="$LAKE_DIR/buf.yaml"
+    cp "$BUF_YAML" "$BUF_YAML.orig"
+    awk '{ print } $0 == "  - buf.build/bufbuild/protovalidate" { print "  - buf.build/acme/unlocked:v1" }' \
+        "$BUF_YAML.orig" > "$BUF_YAML"
+    check_file_contains "$BUF_YAML" "^  - buf.build/acme/unlocked:v1$" "buf.yaml declares a dep buf.lock does not pin"
+    UNLOCKED_LOG="${ABS_OUTPUT_DIR}/validate-unlocked-dep.log"
+    docker run --rm --network none --pull never \
+        -v "${ABS_OUTPUT_DIR}/${LAKE_NAME}:/proto-lake/${LAKE_NAME}" \
+        -e PROTO_LAKE_BASE_PATH=/proto-lake "$DOCKER_IMAGE" validate > "$UNLOCKED_LOG" 2>&1
+    UNLOCKED_EXIT=$?
+    mv "$BUF_YAML.orig" "$BUF_YAML"
+    if [ $UNLOCKED_EXIT -ne 0 ]; then
+        pass "validation fails (exit $UNLOCKED_EXIT) when buf.lock lacks a dep buf.yaml declares"
+    else
+        fail "validation passed with a buf.yaml dep buf.lock does not pin; see $UNLOCKED_LOG"
+    fi
+    check_file_contains "$VAL_LOG" "Running buf build in:" "a passing validation runs buf build"
+    missing='Failure: "buf.build/acme/unlocked" declared in buf.yaml deps but not present in buf.lock; run "buf dep update" to update the lock file'
+    if [ "$(grep -Fc "buf build failed with exit code 1: $missing" "$UNLOCKED_LOG")" = 1 ]; then
+        pass "buf build reports the missing pin once with the registry unreachable"
+    else
+        fail "expected buf's missing-dependency diagnostic; see $UNLOCKED_LOG"
+    fi
+    check_file_contains "$UNLOCKED_LOG" "Run ./protolakew pin in the lake" "the refusal names ./protolakew pin"
+    if [ -n "$LOCK_BEFORE" ] && [ "$(lake_git hash-object buf.lock 2>/dev/null)" = "$LOCK_BEFORE" ]; then
+        pass "every validation left buf.lock as it was"
+    else
+        fail "a validation changed or removed buf.lock"
+    fi
 else
     echo "  Skipping validation (the first build did not succeed)"
 fi

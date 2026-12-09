@@ -1,6 +1,8 @@
 package space.cohub.vdp.protolake.initializer;
 
+import io.quarkus.test.InjectMock;
 import io.quarkus.test.junit.QuarkusTest;
+import space.cohub.vdp.protolake.pipeline.BufLock;
 import space.cohub.vdp.protolake.util.LakeUtil;
 import space.cohub.vdp.protolake.util.template.TemplateEngine;
 import space.cohub.vdp.protolake.util.git.GitCommand;
@@ -36,6 +38,10 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
     @Inject
     LakeInitializer lakeInitializer;
     
+    // Lake creation's buf dep update reads buf.build; LakeInitializerBufLockTest covers it.
+    @InjectMock
+    BufLock bufLock;
+
     @Inject
     WorkspaceInitializer workspaceInitializer;
     
@@ -65,6 +71,19 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
         basePath = expectedBasePath;
     }
     
+    @Test
+    void existingBazelrcLinkSurvivesSeeding() throws IOException {
+        Path path = Files.createDirectories(basePath.resolve("seeded-lake"));
+        Files.writeString(path.resolve("settings.bazelrc"), "build --keep_going\n");
+        Files.createSymbolicLink(path.resolve(".bazelrc"), Path.of("settings.bazelrc"));
+
+        lakeInitializer.initializeLake("seeded-lake", "", "", LakeConfig.getDefaultInstance(), "");
+
+        assertThat(Files.readSymbolicLink(path.resolve(".bazelrc"))).isEqualTo(Path.of("settings.bazelrc"));
+        assertThat(Files.readString(path.resolve("settings.bazelrc"))).isEqualTo("build --keep_going\n");
+        assertThat(gitCommand.revParse(path, "HEAD")).isPresent();
+    }
+
     @Test
     void testInitializeLakeWithDefaults() throws IOException {
         // Create a simple lake with minimal configuration
@@ -194,8 +213,9 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
             lake.getConfig(),
             lake.getLakePrefix()
         ))
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessageContaining("Lake already initialized");
+            .isInstanceOf(LakeInitializer.CreationConflict.class)
+            .hasMessageContaining(lakePath.resolve("lake.yaml").toString())
+            .hasMessageContaining("Move the named entries aside");
     }
     
     @Test
@@ -261,18 +281,13 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
     }
     
     @Test
-    void testCleanupOnFailure() throws IOException {
-        // Test that cleanup happens when initialization fails AFTER directory creation
-        // We do NOT cleanup pre-existing directories to avoid data loss
-        
-        // Create a lake that will fail during initialization
+    void refusalPreservesTheExistingMarker() throws IOException {
         Lake lake = createTestLake("fail-lake", "Fail Lake", "Should cleanup on failure");
 
         // Calculate the expected lake path
         Path lakePath = LakeUtil.getLocalPath(lake, basePath.toString());
 
-        // Create a scenario where initialization fails after directory is created
-        // by creating a lake.yaml to simulate an already-initialized lake
+        // An interrupted initialization can leave just its reservation.
         Files.createDirectories(lakePath);
         Files.writeString(lakePath.resolve("lake.yaml"), "name: fail-lake\n");
 
@@ -284,11 +299,12 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
             lake.getConfig(),
             lake.getLakePrefix()
         ))
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessageContaining("Lake already initialized");
+            .isInstanceOf(LakeInitializer.CreationConflict.class)
+            .hasMessageContaining(lakePath.resolve("lake.yaml").toString())
+            .hasMessageContaining("Move the named entries aside");
 
-        // Verify the directory was NOT cleaned up (we don't delete pre-existing directories)
         assertThat(lakePath).exists();
+        assertThat(Files.readString(lakePath.resolve("lake.yaml"))).isEqualTo("name: fail-lake\n");
 
         // Clean up for the test
         Files.delete(lakePath.resolve("lake.yaml"));
@@ -317,8 +333,9 @@ public class LakeInitializerIntegrationTest extends InitializerTestBase {
             lake.getConfig(),
             lake.getLakePrefix()
         ))
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessageContaining("Lake already initialized");
+            .isInstanceOf(LakeInitializer.CreationConflict.class)
+            .hasMessageContaining(lakePath.resolve("lake.yaml").toString())
+            .hasMessageContaining("Move the named entries aside");
 
         // Verify the existing content was preserved
         assertThat(lakePath).exists();

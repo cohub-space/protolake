@@ -80,10 +80,19 @@ RUN BAZEL_ARCH=$(case "${TARGETARCH}" in arm64) echo "linux-arm64";; amd64) echo
     && curl -fLo /usr/local/bin/bazel "https://github.com/bazelbuild/bazel/releases/download/8.5.1/bazel-8.5.1-${BAZEL_ARCH}" \
     && chmod +x /usr/local/bin/bazel
 
-# Install Buf (multi-arch)
-RUN BUF_ARCH=$(case "${TARGETARCH}" in arm64) echo "Linux-aarch64";; amd64) echo "Linux-x86_64";; *) echo "Linux-${TARGETARCH}";; esac) \
-    && curl -sSL "https://github.com/bufbuild/buf/releases/download/v1.56.0/buf-${BUF_ARCH}" -o /usr/local/bin/buf \
-    && chmod +x /usr/local/bin/buf
+# Validation's lock checks depend on this buf release.
+ARG BUF_VERSION=1.72.0
+ARG BUF_SHA256_AMD64=8720830e26a733da55bb89bcd3cb44849c0965fc0c44fb5d691cccdc64dca5af
+ARG BUF_SHA256_ARM64=bdbb275fb9624104ef4d8513d269cc410a153138646e67136cb3f8cc185be289
+RUN case "${TARGETARCH}" in \
+      amd64) BUF_ARCH=Linux-x86_64; BUF_SHA256="${BUF_SHA256_AMD64}";; \
+      arm64) BUF_ARCH=Linux-aarch64; BUF_SHA256="${BUF_SHA256_ARM64}";; \
+      *) echo "no pinned buf for ${TARGETARCH}" >&2; exit 1;; \
+    esac \
+    && curl -fsSL "https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-${BUF_ARCH}" -o /tmp/buf \
+    && echo "${BUF_SHA256}  /tmp/buf" | sha256sum -c - \
+    && install -m 0755 /tmp/buf /usr/local/bin/buf \
+    && rm /tmp/buf
 
 # The API spec plugins the plugins stage built; running each here checks it
 # starts on the image's platform.
