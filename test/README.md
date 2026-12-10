@@ -40,7 +40,8 @@ test/
 │   ├── test_protolake.sh         gRPC API path through full build pipeline
 │   ├── test_cli.sh               CLI path through protolakew wrapper, API specs included
 │   ├── test_remote_publish.sh    remote publish flow with mock server
-│   └── test_foreign_owner.sh     protolake's git in a lake another user owns
+│   ├── test_foreign_owner.sh     protolake's git in a lake another user owns
+│   └── telemetry_report.sh       reads the tools_telemetry report a lake build wrote
 ├── fixtures/
 │   └── test-protos/       proto fixtures (company_a + company_b, api_demo for the API specs)
 └── runner/
@@ -63,8 +64,11 @@ it. They leave the `protolake-proto-lake:latest` image and each lake's
 tag to build and run instead.
 They also drop every publishing setting a developer's shell may carry
 (`MAVEN_REPO`, `PYPI_REPO`, tokens, npm modes), so no run reaches a real
-registry. Native Karate equivalents, for clearer per-area assertions, would
-go under `e2e/`.
+registry. Every suite that builds a lake points Aspect's tools_telemetry at a
+closed local port (`ASPECT_TOOLS_TELEMETRY_ENDPOINT`: a line in the test lake's
+`.bazelrc`, an entry in `docker-compose.yml`), and `test_cli.sh` fails unless
+its build's report is `{}`, read by `legacy/telemetry_report.sh`. Native
+Karate equivalents, for clearer per-area assertions, would go under `e2e/`.
 
 `test_foreign_owner.sh` is the short one: it runs init, create-bundle and
 validate inside one container, as uid 1001 on a lake uid 4242 owns, which is

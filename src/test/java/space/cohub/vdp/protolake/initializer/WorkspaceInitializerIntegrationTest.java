@@ -7,6 +7,8 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import protolake.v1.Lake;
 import protolake.v1.LakeConfig;
 import protolake.v1.ModuleBazelConfig;
@@ -16,10 +18,14 @@ import protolake.v1.PythonDefaults;
 import protolake.v1.LanguageDefaults;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.List;
+import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -35,6 +41,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 @QuarkusTest
 public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
     
+    private static final String TELEMETRY_OPT_OUT = "common --repo_env=DO_NOT_TRACK=1";
+    private static final Pattern TELEMETRY_ARG = Pattern.compile("^\\s*-e \"DO_NOT_TRACK=1\"\\s*$");
+
     @Inject
     WorkspaceInitializer workspaceInitializer;
     
@@ -96,6 +105,67 @@ public class WorkspaceInitializerIntegrationTest extends InitializerTestBase {
         );
     }
     
+    @Test
+    void initializeWorkspace_freshLake_bazelrcTurnsOffToolsTelemetry() throws IOException {
+        Lake lake = createTestLake("telemetry-lake");
+        Path lakePath = basePath.resolve("telemetry-lake");
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        List<String> lines = Files.readAllLines(lakePath.resolve(".bazelrc"));
+        assertThat(lines).containsOnlyOnce(TELEMETRY_OPT_OUT);
+        assertThat(lines.indexOf(TELEMETRY_OPT_OUT))
+            .as("the opt-out sits above the remote-cache import")
+            .isLessThan(lines.indexOf("try-import %workspace%/.bazelrc.remote-cache"));
+    }
+
+    @Test
+    void initializeWorkspace_existingBazelrc_leftByteForByte() throws IOException {
+        Lake lake = createTestLake("older-lake");
+        Path lakePath = basePath.resolve("older-lake");
+        Files.createDirectories(lakePath);
+        // A lake initialised before the opt-out, with a hand edit: no line and no
+        // trailing newline. The template seeds .bazelrc only when it is absent.
+        byte[] earlier = ("# Enable bzlmod (default in Bazel 8)\n"
+                + "common --enable_bzlmod\n"
+                + "build --jobs=2\n"
+                + "try-import %workspace%/.bazelrc.remote-cache").getBytes(StandardCharsets.UTF_8);
+        Files.write(lakePath.resolve(".bazelrc"), earlier);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        assertThat(Files.readAllBytes(lakePath.resolve(".bazelrc"))).isEqualTo(earlier);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"default-lake, ''", "team-alpha, org/teams", "my_lake, org/division"})
+    void initializeWorkspace_anyLakeIdentity_wrapperPassesDoNotTrackOnce(String name, String prefix)
+            throws IOException {
+        Lake lake = createTestLake(name).toBuilder().setLakePrefix(prefix).build();
+        Path lakePath = LakeUtil.getLocalPath(lake, basePath.toString());
+        Files.createDirectories(lakePath);
+
+        workspaceInitializer.initializeWorkspace(lake);
+
+        List<String> lines = Files.readAllLines(lakePath.resolve("protolakew"));
+        assertThat(lines).contains("LAKE_NAME=\"" + name + "\"", "LAKE_PREFIX=\"" + prefix + "\"");
+        List<Integer> hits = IntStream.range(0, lines.size())
+            .filter(i -> TELEMETRY_ARG.matcher(lines.get(i)).matches())
+            .boxed()
+            .toList();
+        assertThat(hits).as("uncommented DO_NOT_TRACK arguments").hasSize(1);
+        int open = lines.indexOf("DOCKER_ARGS=(");
+        assertThat(open).as("the first DOCKER_ARGS block").isNotNegative();
+        int close = open + lines.subList(open, lines.size()).indexOf(")");
+        int parse = IntStream.range(0, lines.size())
+            .filter(i -> lines.get(i).startsWith("# Parse CLI flags"))
+            .findFirst()
+            .orElse(-1);
+        assertThat(hits.get(0)).as("inside the first DOCKER_ARGS block").isGreaterThan(open).isLessThan(close);
+        assertThat(close).as("the block closes before the flags are parsed").isLessThan(parse);
+    }
+
     @Test
     void testInitializeWorkspaceWithCustomVersions() throws IOException {
         // Create lake with custom versions
