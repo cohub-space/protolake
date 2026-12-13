@@ -62,6 +62,7 @@ DOCKER_ARGS=(
     --rm
     -v "${SCRIPT_DIR}:${MOUNT_TARGET}"
     -e "PROTO_LAKE_BASE_PATH=/proto-lake"
+    -e "DO_NOT_TRACK=1"
 )
 
 # Parse CLI flags that map to env vars (must happen before env var passthrough,

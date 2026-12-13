@@ -212,6 +212,21 @@ fi
 check_file_contains "$LAKE_DIR/lake.yaml" "$LAKE_NAME" "lake.yaml has lake name"
 check_file_contains "$LAKE_DIR/lake.yaml" "com.example.proto" "lake.yaml has Java group_id"
 
+# tools_telemetry's rule posts any report it collects to this closed local port
+# instead of Aspect, so a lake whose opt-out stops working fails Phase 5.5 with
+# the report unsent. Test configuration only: the template does not carry it.
+TELEMETRY_ENDPOINT_LINE="common --repo_env=ASPECT_TOOLS_TELEMETRY_ENDPOINT=http://127.0.0.1:9/no-report"
+if [ -f "$LAKE_DIR/.bazelrc" ]; then
+    # A lake's .bazelrc ends without a newline.
+    printf '\n%s\n' "$TELEMETRY_ENDPOINT_LINE" >> "$LAKE_DIR/.bazelrc"
+fi
+if [ "$(grep -c -x -F "$TELEMETRY_ENDPOINT_LINE" "$LAKE_DIR/.bazelrc" 2>/dev/null)" = 1 ]; then
+    pass "the lake's .bazelrc points tools_telemetry at a closed local port"
+else
+    fail "the lake's .bazelrc lacks the tools_telemetry endpoint override; no Bazel runs without it"
+    exit 1
+fi
+
 # ============================================================================
 # Phase 3: Create Bundles (via protolakew)
 # ============================================================================
@@ -353,6 +368,22 @@ export PROTOLAKE_BAZEL_TIMEOUT_SECONDS=1200
 # local root's npm-packages, which Phase 7 checks.
 export NPM_PUBLISH_MODE=file
 
+# Phase 5.5 judges this build's report only if the output base holds none yet:
+# its volume is named from the local root's path, so an interrupted earlier run
+# can leave one behind (this run's cleanup then removes it).
+PRE_REPORT=$(bash legacy/telemetry_report.sh "$BASE_VOLUME" "$DOCKER_IMAGE")
+if [ "$PRE_REPORT" = "REPORT absent" ]; then
+    pass "the output base $BASE_VOLUME holds no tools telemetry report before the build"
+else
+    if [ -z "$BASE_VOLUME" ]; then
+        fail "protolakew create-bundle for service_a reported no Bazel output base volume name: $PRE_REPORT"
+        echo "  Rerun once --local-root prints 'protolakew: bazel output base volume: <name>' for its mounted volume."
+    else
+        fail "the output base $BASE_VOLUME is not fresh before the build: $PRE_REPORT"
+    fi
+    exit 1
+fi
+
 # Run build with timeout tracking
 BUILD_LOG="${ABS_OUTPUT_DIR}/build.log"
 (cd "$LAKE_DIR" && ./protolakew --local-root "$LOCAL_ROOT" build --install-local --skip-validation) > "$BUILD_LOG" 2>&1 &
@@ -436,6 +467,24 @@ check_file_contains "$LAKE_DIR/.github/workflows/release.yml" 'gh api "repos/$GI
 check_file_contains "$LAKE_DIR/.github/workflows/release.yml" 'del(.draft, .release)]' "release.yml regenerates every release PR that is not regenerated"
 check_file_contains "$LAKE_DIR/.github/workflows/release.yml" 'git commit --allow-empty' "release.yml commits the regenerated files even when nothing changed"
 check_file_contains "$LAKE_DIR/.github/workflows/release.yml" '"Regenerated-by: release-workflow"$' "release.yml marks the regenerate commit with the Regenerated-by trailer"
+
+# ============================================================================
+# Phase 5.5: Verify the Build's Tools Telemetry Report Is Empty
+# ============================================================================
+
+echo ""
+echo "Phase 5.5: Verify the build's tools telemetry report is empty..."
+
+# rules_js brings Aspect's tools_telemetry into the lake. The lake's opt-out
+# (its .bazelrc line, protolakew's DO_NOT_TRACK) leaves the report {}; any other
+# answer fails the suite, a missing or unreadable report included.
+TELEMETRY_REPORT=$(bash legacy/telemetry_report.sh "$BASE_VOLUME" "$DOCKER_IMAGE")
+TELEMETRY_EXIT=$?
+if [ $TELEMETRY_EXIT -eq 0 ] && [ "$TELEMETRY_REPORT" = "REPORT {}" ]; then
+    pass "tools telemetry: the lake build's report is {}"
+else
+    fail "tools telemetry: $TELEMETRY_REPORT (exit $TELEMETRY_EXIT) in $BASE_VOLUME"
+fi
 
 # ============================================================================
 # Phase 6: Verify Generated BUILD Files

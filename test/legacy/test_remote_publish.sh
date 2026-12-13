@@ -285,6 +285,21 @@ fi
 LAKE_DIR="$OUTPUT_DIR/$LAKE_NAME"
 check_file "$LAKE_DIR/protolakew" "protolakew wrapper script"
 
+# tools_telemetry's rule posts any report it collects to this closed local port
+# instead of Aspect, so a lake whose opt-out stops working sends nothing from
+# this suite. Test configuration only: the template does not carry it.
+TELEMETRY_ENDPOINT_LINE="common --repo_env=ASPECT_TOOLS_TELEMETRY_ENDPOINT=http://127.0.0.1:9/no-report"
+if [ -f "$LAKE_DIR/.bazelrc" ]; then
+    # A lake's .bazelrc ends without a newline.
+    printf '\n%s\n' "$TELEMETRY_ENDPOINT_LINE" >> "$LAKE_DIR/.bazelrc"
+fi
+if [ "$(grep -c -x -F "$TELEMETRY_ENDPOINT_LINE" "$LAKE_DIR/.bazelrc" 2>/dev/null)" = 1 ]; then
+    pass "the lake's .bazelrc points tools_telemetry at a closed local port"
+else
+    fail "the lake's .bazelrc lacks the tools_telemetry endpoint override; no Bazel runs without it"
+    exit 1
+fi
+
 # ============================================================================
 # Phase 4: Create Bundle & Copy Protos
 # ============================================================================

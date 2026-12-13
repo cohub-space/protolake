@@ -2,6 +2,11 @@
 common --enable_bzlmod
 common --registry=https://bcr.bazel.build
 
+# Turn off the usage report Aspect's tools_telemetry (pulled in by rules_js)
+# sends from every fresh output base. Once an image with the opt-out generates
+# this lake's protolakew, the wrapper also sets DO_NOT_TRACK in the container.
+common --repo_env=DO_NOT_TRACK=1
+
 # Output base configuration - ensures consistent location
 startup --output_base=/home/protolake/.cache/bazel
 
