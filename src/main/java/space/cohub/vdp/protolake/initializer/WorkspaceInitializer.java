@@ -13,6 +13,7 @@ import protolake.v1.RemoteCacheConfig;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -29,6 +30,12 @@ import java.util.Set;
 @ApplicationScoped
 public class WorkspaceInitializer {
     private static final Logger LOG = Logger.getLogger(WorkspaceInitializer.class);
+
+    /**
+     * The lake's rules_jvm_external lock in the lake root. {@code ./protolakew pin} writes it.
+     * See {@link #createModuleBazel(Lake)} for when MODULE.bazel names the lock.
+     */
+    public static final String MAVEN_LOCK_FILE = "maven_install.json";
 
     @Inject
     TemplateEngine templateEngine;
@@ -85,9 +92,11 @@ public class WorkspaceInitializer {
 
     /**
      * Creates MODULE.bazel with all necessary dependencies.
-     * This is a template file that needs variable substitution.
+     * This is a template file that needs variable substitution. When {@link #MAVEN_LOCK_FILE}
+     * resolves to a regular file in the lake root, maven.install names it as its lock.
+     * Package-private so a test can render it without the rest of the workspace.
      */
-    private void createModuleBazel(Lake lake) throws IOException {
+    void createModuleBazel(Lake lake) throws IOException {
         Map<String, Object> context = buildTemplateContext(lake);
         context.put("cohub_api_version", CohubApiModule.VERSION);
         context.put("cohub_api_module_path", cohubApiModule.path().toString());
@@ -142,10 +151,33 @@ public class WorkspaceInitializer {
         }
         
         Path lakePath = LakeUtil.getLocalPath(lake, basePath);
+        String lakeName = LakeUtil.extractLakeId(lake.getName());
+        context.put("maven_lock_file", hasMavenLockFile(lakePath, lakeName));
         Path modulePath = lakePath.resolve("MODULE.bazel");
         templateEngine.renderToFile("bazel/MODULE.bazel.tmpl", context, modulePath);
-        String lakeName = LakeUtil.extractLakeId(lake.getName());
         LOG.debugf("Created MODULE.bazel for lake: %s", lakeName);
+    }
+
+    private static boolean hasMavenLockFile(Path lakePath, String lakeName) {
+        BasicFileAttributes lock;
+        try {
+            lock = Files.readAttributes(lakePath.resolve(MAVEN_LOCK_FILE), BasicFileAttributes.class);
+        } catch (IOException e) {
+            lock = null;
+        }
+        if (lock == null || !lock.isRegularFile()) {
+            LOG.warnf("Lake %s: its Maven artifacts resolve without hashes because protolake could not confirm that "
+                    + "%s in the lake root is a regular file. Move aside any entry blocking that path. "
+                    + "If a buf module has no .proto file, add one first (create-bundle adds one in a new lake). "
+                    + "Then run ./protolakew pin from the lake root and commit the lock changes it lists.",
+                    lakeName, MAVEN_LOCK_FILE);
+            return false;
+        }
+        if (lock.size() == 0) {
+            LOG.warnf("Lake %s: %s is empty, so its Maven artifacts are not pinned yet. "
+                    + "./protolakew pin fills it. An interrupted pin can leave it empty.", lakeName, MAVEN_LOCK_FILE);
+        }
+        return true;
     }
 
     /**

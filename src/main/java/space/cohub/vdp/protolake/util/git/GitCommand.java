@@ -195,7 +195,7 @@ public class GitCommand {
         try {
             boolean finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
-                process.destroyForcibly();
+                process.destroyForcibly().onExit().join();
                 throw new IOException("Git command timed out: " + command);
             }
 
@@ -214,6 +214,7 @@ public class GitCommand {
                     ": " + command + "\n" + error);
             }
         } catch (InterruptedException e) {
+            process.destroyForcibly().onExit().join();
             Thread.currentThread().interrupt();
             throw new IOException("Git command interrupted", e);
         }

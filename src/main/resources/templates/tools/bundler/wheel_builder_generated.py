@@ -5,7 +5,9 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -22,6 +24,110 @@ from api_spec_files_generated import api_spec_files  # noqa: E402
 # Where the wheel carries the bundle's API specs: its .dist-info directory,
 # which importlib.metadata reads without the specs being an importable module.
 API_SPECS_DIR = "api-specs"
+
+BDIST_WHEEL_PROVIDER = "a bdist_wheel provider (setuptools.command.bdist_wheel or wheel)"
+
+# A pip lookup can change setuptools' distutils finder for the rest of the
+# process. Ask a fresh interpreter about each module, with pip's cwd and env.
+TOOLCHAIN_PROBE = """
+import importlib.util, json, os, sys
+
+name = sys.argv[1]
+try:
+    present = importlib.util.find_spec(name) is not None
+except ImportError:  # its parent package is missing
+    present = False
+
+report = {"modules": {name: present}}
+if name == "setuptools":
+    details = None
+    if present:
+        import setuptools
+        details = [getattr(setuptools, "__version__", "unknown"), os.path.dirname(setuptools.__file__)]
+    report["setuptools"] = details
+print(json.dumps(report))
+"""
+
+
+def read_toolchain_report(name, cwd, timeout):
+    """Return the module's presence and, for setuptools, its version and location."""
+    def refuse(reason):
+        print(f"Error: cannot check {sys.executable} for pip, setuptools and {BDIST_WHEEL_PROVIDER}: {reason}. "
+              "Repair the Python toolchain so the check can report its installed modules, then rerun the build.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        # A script on stdin has a __file__ for older setuptools' pip stack inspection.
+        probe = subprocess.run([sys.executable, "-", name], input=TOOLCHAIN_PROBE.encode(), cwd=cwd,
+                               capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        output = e.stdout or e.stderr
+        refuse("the check timed out after 60 seconds and "
+               + (f"printed {output!a}" if output else "printed nothing"))
+    except (OSError, subprocess.SubprocessError) as e:
+        reason = str(e)
+        refuse(f"could not run the check ({reason!a})")
+
+    if probe.returncode != 0:
+        output = b"\n".join(part.rstrip(b"\r\n") for part in (probe.stdout, probe.stderr) if part)
+        refuse(f"the check exited {probe.returncode} and "
+               + (f"printed {output!a}" if output else "printed nothing"))
+    if not probe.stdout:
+        refuse("the check printed nothing on stdout" + (f" (stderr: {probe.stderr!a})" if probe.stderr else ""))
+    lines = probe.stdout.split(b"\n")
+    line = lines[-1] if lines[-1] else lines[-2]
+    try:
+        report = json.loads(line.decode("utf-8"))
+        present = report["modules"][name]
+        if not isinstance(present, bool):
+            raise ValueError(f"modules.{name} must be a boolean")
+        if name != "setuptools":
+            return present, None
+        details = report["setuptools"]
+        if present:
+            if not (isinstance(details, list) and len(details) == 2
+                    and all(isinstance(value, str) and value for value in details)):
+                raise ValueError("setuptools must give its version and location")
+        elif details is not None:
+            raise ValueError("setuptools must be null when the module is missing")
+        return present, details
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
+        reason = str(e)
+        refuse(f"the check printed {line!a} ({reason!a})")
+
+
+def check_offline_toolchain(cwd):
+    """Exits 1 unless this interpreter has what pip needs to build the wheel offline.
+
+    pip runs with --no-build-isolation and --no-index, so pip, setuptools and
+    a bdist_wheel provider (setuptools' own, from 70.1, or the wheel package)
+    must already be installed. Prints the setuptools the wheel builds with.
+    """
+    from time import monotonic
+    deadline = monotonic() + 60
+
+    def probe(name):
+        return read_toolchain_report(name, cwd, max(0, deadline - monotonic()))
+
+    pip, _ = probe("pip")
+    setuptools, details = probe("setuptools")
+    bdist_wheel, _ = probe("setuptools.command.bdist_wheel")
+    wheel, _ = probe("wheel")
+    missing = [name for name, present in (
+        ("pip", pip),
+        ("setuptools", setuptools),
+        (BDIST_WHEEL_PROVIDER, bdist_wheel or wheel),
+    ) if not present]
+    if missing:
+        print(f"Error: cannot build the wheel offline: {sys.executable} (Python {platform.python_version()}) "
+              f"is missing {', '.join(missing)}. protolake builds wheels with the Python toolchain's own "
+              "setuptools and never downloads one. Fix: keep the lake's Python toolchain (python.toolchain in "
+              "protolake's MODULE.bazel template) on a version whose python-build-standalone build carries "
+              "setuptools, as 3.11's does, or move the wheel build off setuptools.", file=sys.stderr)
+        sys.exit(1)
+    version, location = (value if value.isprintable() else ascii(value) for value in details)
+    print(f"Building the wheel offline with setuptools {version} from {location}")
 
 
 def read_bundle_version(bundle_yaml_path):
@@ -258,10 +364,14 @@ def main():
                 elif file.endswith('.py'):
                     print(f"{subindent}{file}")
 
-        # Build the wheel
+        # Build the wheel. --no-build-isolation builds with the toolchain's own
+        # setuptools, not one pip would download into a fresh environment;
+        # --no-index also stops pip's self-version check, so no index is read.
+        check_offline_toolchain(tmpdir)
         print("\nBuilding wheel...")
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "wheel", ".", "--wheel-dir", ".", "--no-deps"],
+            [sys.executable, "-m", "pip", "wheel", ".", "--wheel-dir", ".", "--no-deps",
+             "--no-build-isolation", "--no-index"],
             cwd=tmpdir,
             capture_output=True,
             text=True
