@@ -209,7 +209,7 @@ public class BuildOrchestrator {
         List<ValidationError> refused = providedImportCheck.check(lakeRoot, lakeRelativeTarget);
         if (!refused.isEmpty()) {
             metadata = recordOnBuildPhase(metadata,
-                refused.stream().map(error -> "ERROR " + describe(error)).toList(), refused);
+                refused.stream().map(error -> "ERROR " + error.describe()).toList(), refused);
             listener.onMetadataUpdate(metadata);
             listener.onPhaseComplete("Building", false, refused.size() + " API exposure error(s)");
             throw new BuildException("API exposure checks failed",
@@ -278,11 +278,11 @@ public class BuildOrchestrator {
                 bundle.asyncApiGenerator().isEmpty() ? "" : "; AsyncAPI by " + bundle.asyncApiGenerator()));
         }
         for (ValidationError warning : result.findings(ValidationError.Severity.WARNING)) {
-            listener.onWarning(describe(warning));
-            logs.add("WARNING " + describe(warning));
+            listener.onWarning(warning.describe());
+            logs.add("WARNING " + warning.describe());
         }
         List<ValidationError> errors = result.findings(ValidationError.Severity.ERROR);
-        errors.forEach(error -> logs.add("ERROR " + describe(error)));
+        errors.forEach(error -> logs.add("ERROR " + error.describe()));
 
         metadata = recordOnBuildPhase(metadata, logs, errors);
         listener.onMetadataUpdate(metadata);
@@ -310,20 +310,12 @@ public class BuildOrchestrator {
         if (!errors.isEmpty()) {
             build.setStatus(PhaseStatus.Status.FAILED)
                 .setErrorMessage("API exposure checks failed:\n" + errors.stream()
-                    .map(BuildOrchestrator::describe)
+                    .map(ValidationError::describe)
                     .collect(Collectors.joining("\n")));
         }
         return metadata.toBuilder()
             .setPhaseStatuses(metadata.getPhaseStatuses().toBuilder().setBuild(build.build()).build())
             .build();
-    }
-
-    /** {@code file:line:column: message}, without the position when it is unknown. */
-    static String describe(ValidationError finding) {
-        String position = finding.getLine() > 0
-            ? String.format(":%d:%d", finding.getLine(), finding.getColumn())
-            : "";
-        return finding.getFile() + position + ": " + finding.getMessage();
     }
 
     private BuildResponse createBuildResponse(BuildOperationMetadata metadata) {

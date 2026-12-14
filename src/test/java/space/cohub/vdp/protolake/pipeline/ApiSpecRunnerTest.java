@@ -90,7 +90,8 @@ class ApiSpecRunnerTest {
         assertThat(error.getColumn()).isEqualTo(5);
         ValidationError warning = specs.findings().get(1);
         assertThat(warning.getSeverity()).isEqualTo(ValidationError.Severity.WARNING);
-        assertThat(warning.getFile()).as("a bundle-wide finding names the bundle").isEqualTo("api");
+        assertThat(warning.getFile()).isNull();
+        assertThat(warning.describe()).isEqualTo("the plugin's AsyncAPI failed the check");
         assertThat(specs.specs()).containsExactly(
                 bin.resolve("api/api_api_specs/api.openapi.json"),
                 bin.resolve("api/api_api_specs/api.asyncapi.json"));

@@ -52,6 +52,20 @@ public class ValidationError {
     public String getMessage() {
         return message;
     }
+
+    /** Formats the message with the available source location. */
+    public String describe() {
+        if (file == null || file.isBlank() || file.equals(".")) {
+            return message;
+        }
+        if (line <= 0) {
+            return file + ": " + message;
+        }
+        if (column <= 0) {
+            return String.format("%s:%d: %s", file, line, message);
+        }
+        return String.format("%s:%d:%d: %s", file, line, column, message);
+    }
     
     public Type getType() {
         return type;

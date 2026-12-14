@@ -208,11 +208,10 @@ public class ApiSpecRunner {
         List<ValidationError> findings = new ArrayList<>();
         for (JsonNode item : root.path("findings")) {
             boolean error = "ERROR".equals(item.path("severity").asText());
-            String file = item.path("file").isTextual() ? item.path("file").asText() : bundle.packagePath();
             findings.add(ValidationError.newBuilder()
                     .setType(ValidationError.Type.API_EXPOSURE)
                     .setSeverity(error ? ValidationError.Severity.ERROR : ValidationError.Severity.WARNING)
-                    .setFile(file)
+                    .setFile(item.path("file").textValue())
                     .setLine(item.path("line").asInt(0))
                     .setColumn(item.path("column").asInt(0))
                     .setMessage(item.path("message").asText())

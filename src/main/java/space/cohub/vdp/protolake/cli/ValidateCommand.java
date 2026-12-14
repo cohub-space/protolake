@@ -43,10 +43,7 @@ public class ValidateCommand implements Runnable {
                 System.out.println("[protolake] Validation passed.");
             } else {
                 System.err.println("[protolake] Validation failed:");
-                for (var error : result.getErrors().getErrors()) {
-                    ConsoleLine.print(System.err, "  %s:%d:%d: %s",
-                            error.getFile(), error.getLine(), error.getColumn(), error.getMessage());
-                }
+                ConsoleLine.printFindings(System.err, result.getErrors());
                 throw new CommandLine.ExecutionException(
                         new CommandLine(this), "Validation failed");
             }
