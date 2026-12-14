@@ -58,7 +58,8 @@ config:
   validation:
     buf_config_path: "./buf.yaml"
 
-# Note: Repository URLs are configured via environment variables:
-# MAVEN_REPO_URL - Maven repository URL (default: file://${user.home}/.m2/repository)
-# PYPI_URL - PyPI repository URL (default: file://${user.home}/.cache/pip/simple)
-# NPM_REGISTRY - NPM registry URL (default: file://${user.home}/.npm)
+# Note: Publishing is configured via environment variables, with these protolakew defaults:
+# MAVEN_REPO - Maven repository URL (default: file://<user-home>/.m2/repository)
+# PYPI_REPO - PyPI repository URL or path (default: <user-home>/.cache/pip/simple)
+# NPM_PUBLISH_MODE - npm publishing mode (default: skip)
+# NPM_REGISTRY_URL - npm registry URL for NPM_PUBLISH_MODE=registry (no default)

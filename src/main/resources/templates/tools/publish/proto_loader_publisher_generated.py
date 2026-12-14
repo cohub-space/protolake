@@ -269,7 +269,11 @@ def publish_proto_loader_package(bundle_path, package_name, version):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Build proto-loader npm package')
+    parser = argparse.ArgumentParser(
+        description='Build proto-loader npm package',
+        epilog='Publish mode reads NPM_PUBLISH_MODE (default: file, a copy in '
+               '~/.proto-lake/npm-packages). protolakew always sets it, to skip '
+               'unless you choose another.')
 
     # Build mode (used by the bundler) and publish mode (used by per-bundle py_binary).
     parser.add_argument('--output',
