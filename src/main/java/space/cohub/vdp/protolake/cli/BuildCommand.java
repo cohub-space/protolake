@@ -29,6 +29,10 @@ public class BuildCommand implements Runnable {
     @CommandLine.Option(names = "--skip-validation", description = "Skip buf lint/breaking checks")
     boolean skipValidation;
 
+    @CommandLine.Option(names = "--allow-partial-build",
+            description = "Accept skipped packages and non-zero Bazel exits that report partial success")
+    boolean allowPartialBuild;
+
     @CommandLine.Option(names = "--bundle", description = "Bundle name to build (repeatable, empty = all)")
     List<String> bundleNames = new ArrayList<>();
 
@@ -64,7 +68,7 @@ public class BuildCommand implements Runnable {
                 String target = lakeRelativePath;
                 ConsoleLine.print(System.out, "[protolake] Building lake: %s", LakeUtil.extractLakeId(lake.getName()));
                 buildOrchestrator.buildTargetSync(lake, target, skipValidation, installLocalConfig,
-                        null, listener, metadata);
+                        null, listener, metadata, allowPartialBuild);
             } else {
                 // Build specific bundles
                 for (String bundleName : bundleNames) {
@@ -72,7 +76,7 @@ public class BuildCommand implements Runnable {
                     String target = BundleUtil.getWorkspaceRelativePath(lake, bundle);
                     ConsoleLine.print(System.out, "[protolake] Building bundle: %s", bundleName);
                     metadata = buildOrchestrator.buildTargetSync(lake, target, skipValidation, installLocalConfig,
-                            null, listener, metadata);
+                            null, listener, metadata, allowPartialBuild);
                 }
             }
         } catch (BuildOrchestrator.BuildException e) {
