@@ -166,7 +166,8 @@ if [ -n "${LOCAL_ROOT}" ]; then
     # VM's native filesystem; the stable hashed name is printed so
     # `docker volume rm` cleanup stays discoverable after the workspace
     # is deleted.
-    LOCAL_ROOT_HASH="$(printf '%s' "${LOCAL_ROOT}" | shasum -a 256 2>/dev/null | cut -c1-8)"
+    # Without shasum this pipeline fails; `|| true` leaves the hash empty for cksum.
+    LOCAL_ROOT_HASH="$(printf '%s' "${LOCAL_ROOT}" | shasum -a 256 2>/dev/null | cut -c1-8 || true)"
     if [ -z "${LOCAL_ROOT_HASH}" ]; then
         LOCAL_ROOT_HASH="$(printf '%s' "${LOCAL_ROOT}" | cksum | cut -d' ' -f1)"
     fi
