@@ -5,11 +5,11 @@ A [Proto Lake](https://github.com/cohub-space/protolake) repository containing p
 ## Quick Start
 
 ```bash
-# Build all bundles (installs artifacts locally by default)
+# Build all bundles and install Java and Python packages locally
 ./protolakew build --install-local
 ```
 
-That's it. The wrapper pulls a Docker image, runs Gazelle + Bazel inside the container, and publishes artifacts to your local Maven/PyPI/npm caches.
+The wrapper pulls a Docker image, runs Gazelle and Bazel inside the container, and installs Java and Python packages in your local Maven and PyPI caches. It skips npm publishing by default.
 
 ## Prerequisites
 
@@ -67,27 +67,26 @@ let release-please bump it) and rebuild.
 
 ## Publishing
 
-By default, `--install-local` publishes artifacts to local caches:
+With the wrapper defaults, `--install-local` uses these destinations.
 
 | Language   | Local destination                        |
 |------------|------------------------------------------|
 | Java (JAR) | `~/.m2/repository/`                     |
 | Python (wheel) | `~/.cache/pip/simple/`              |
-| npm        | `~/.proto-lake/npm-packages/`            |
+| npm        | Skipped by default. Set `NPM_PUBLISH_MODE=file` to copy packages to `~/.proto-lake/npm-packages/`. |
 
 ### Remote publishing
 
-Pass registry URLs and a token via CLI flags or environment variables:
+Pass registry URLs as flags and the token through the environment.
 
 ```bash
-./protolakew build --install-local \
+REGISTRY_TOKEN="$REGISTRY_TOKEN" ./protolakew build --install-local \
   --maven-repo  https://maven.example.com/repository/releases \
   --pypi-repo   https://pypi.example.com/simple \
-  --npm-registry-url https://npm.example.com/ \
-  --registry-token "$REGISTRY_TOKEN"
+  --npm-registry-url https://npm.example.com/
 ```
 
-Or export the equivalent environment variables (`MAVEN_REPO`, `PYPI_REPO`, `NPM_REGISTRY_URL`, `REGISTRY_TOKEN`).
+Or export `MAVEN_REPO`, `PYPI_REPO`, `NPM_REGISTRY_URL`, `NPM_PUBLISH_MODE=registry`, and `REGISTRY_TOKEN`.
 
 ## Configuration
 
@@ -125,10 +124,11 @@ jobs:
 
       - name: Build and publish
         env:
-          MAVEN_REPO: $\{secrets.MAVEN_REPO\}
-          PYPI_REPO: $\{secrets.PYPI_REPO\}
-          NPM_REGISTRY_URL: $\{secrets.NPM_REGISTRY_URL\}
-          REGISTRY_TOKEN: $\{secrets.REGISTRY_TOKEN\}
+          MAVEN_REPO: $\{\{ secrets.MAVEN_REPO \}\}
+          PYPI_REPO: $\{\{ secrets.PYPI_REPO \}\}
+          NPM_PUBLISH_MODE: registry
+          NPM_REGISTRY_URL: $\{\{ secrets.NPM_REGISTRY_URL \}\}
+          REGISTRY_TOKEN: $\{\{ secrets.REGISTRY_TOKEN \}\}
         run: ./protolakew build --install-local
 ```
 
@@ -139,7 +139,7 @@ jobs:
 | `PROTOLAKE_IMAGE` | Docker image to use | `ghcr.io/cohub-space/protolake:latest` |
 | `MAVEN_REPO` | Maven repository URL or local path | `~/.m2/repository` |
 | `PYPI_REPO` | PyPI repository URL or local path | `~/.cache/pip/simple` |
-| `NPM_PUBLISH_MODE` | npm publish mode: `file`, `link`, or `registry` | `file` |
+| `NPM_PUBLISH_MODE` | `file` copies packages locally, `link` runs `npm link` in the container, and `registry` publishes to a remote registry. `--js-target` selects `workspace`. | `skip` |
 | `NPM_REGISTRY_URL` | npm registry URL (when mode=registry) | — |
 | `REGISTRY_TOKEN` | Bearer token for remote registries | — |
 | `PROTOLAKE_GAZELLE_SOURCE_PATH` | Local path to protolake-gazelle (dev override) | — |
