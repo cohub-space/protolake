@@ -175,6 +175,17 @@ class ProtolakewCredentialsTest {
         assertThat(run.forwardedDigests()).isEqualTo(digests(Map.of("REGISTRY_TOKEN", token)));
     }
 
+    @Test
+    void localRootWithoutShasum_takesTheCksumFallback() throws Exception {
+        String root = tempDir.resolve("local-root").toString();
+        List<String> fallback = protolakew(Map.of(), "--local-root", root, "build").argv();
+        assertThat(fallback).anyMatch(
+                a -> a.matches("protolake-base-cred-lake-\\d+:/home/protolake/\\.cache/bazel"));
+        Files.delete(bin.resolve("shasum"));
+
+        assertThat(protolakew(Map.of(), "--local-root", root, "build").argv()).isEqualTo(fallback);
+    }
+
     private static void assertFlagChildren(DockerRun run, String... tools) {
         List<String> children = run.events().stream().filter(e -> !e.equals("docker")).toList();
         assertThat(children.stream().distinct().toList()).as("REGISTRY_TOKEN in wrapper children")
