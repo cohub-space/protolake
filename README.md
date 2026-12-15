@@ -16,7 +16,7 @@ Prereqs: Docker, git.
 
 ```bash
 # 1. Initialize a new lake (docker-direct, since `protolakew` doesn't exist yet).
-mkdir my-lake && cd my-lake &&
+mkdir my-lake && cd ./my-lake &&
 docker run --rm -v "$(pwd):/proto-lake/my-lake" \
   -e PROTO_LAKE_BASE_PATH=/proto-lake \
   ghcr.io/cohub-space/protolake:latest \
