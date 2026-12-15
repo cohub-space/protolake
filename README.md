@@ -16,8 +16,8 @@ Prereqs: Docker, git.
 
 ```bash
 # 1. Initialize a new lake (docker-direct, since `protolakew` doesn't exist yet).
-mkdir my-lake && cd my-lake
-docker run --rm -v "$(pwd):/proto-lake" \
+mkdir my-lake && cd ./my-lake &&
+docker run --rm -v "$(pwd):/proto-lake/my-lake" \
   -e PROTO_LAKE_BASE_PATH=/proto-lake \
   ghcr.io/cohub-space/protolake:latest \
   init --name my-lake \
@@ -39,7 +39,7 @@ docker run --rm -v "$(pwd):/proto-lake" \
 ```
 
 After step 4, the published artifacts are usable by local builds:
-- Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>/`
+- Java: `~/.m2/repository/com/example/proto/my-service-proto/<version>-local/`
 - Python: `~/.cache/pip/simple/example_my_service_proto/`
 - JavaScript/TypeScript publishing defaults to `skip`.
   Set `NPM_PUBLISH_MODE=file` to copy packages to `~/.proto-lake/npm-packages/`.

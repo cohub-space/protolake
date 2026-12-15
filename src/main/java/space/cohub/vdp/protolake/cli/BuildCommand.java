@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 @Dependent
-@CommandLine.Command(name = "build", description = "Build the lake (Gazelle + Validation + Bazel + Publish)")
+@CommandLine.Command(name = "build", description = "Build the lake (Gazelle + Validation + Bazel + API specs)")
 public class BuildCommand implements Runnable {
 
     @CommandLine.Option(names = "--lake-path", description = "Path to the lake directory (default: auto-detect)")

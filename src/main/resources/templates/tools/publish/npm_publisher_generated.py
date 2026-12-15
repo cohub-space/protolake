@@ -70,8 +70,8 @@ def publish_npm_package(bundle_path, package_name, version):
 
         if publish_mode == 'skip':
             print(f"JS publishing skipped for {package_name}")
-            print(f"  Use --js-target=<path> for local workspace install")
-            print(f"  Use --npm-registry-url=<url> for remote registry publish")
+            print(f"  Use --js-target <path> for local workspace install")
+            print(f"  Use --npm-registry-url <url> for remote registry publish")
             return True  # Success — skipping is intentional
 
         elif publish_mode == 'link':
@@ -146,7 +146,7 @@ def publish_npm_package(bundle_path, package_name, version):
             js_targets_str = os.environ.get('JS_TARGETS', '')
             if not js_targets_str.strip():
                 print("Warning: NPM_PUBLISH_MODE=workspace but JS_TARGETS not set", file=sys.stderr)
-                print("  Use --js-target=<path> in protolakew", file=sys.stderr)
+                print("  Use --js-target <path> in protolakew", file=sys.stderr)
                 return True  # Non-fatal
 
             # Accept both comma and newline separators
@@ -234,8 +234,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Environment variables:
-  NPM_PUBLISH_MODE    Publishing mode (default: skip)
-                      - skip: skip JS publishing (default without --js-target)
+  NPM_PUBLISH_MODE    Publishing mode (default: link). protolakew always sets
+                      it, to skip unless you choose another.
+                      - skip: skip JS publishing
                       - link: npm link for local development
                       - local-registry: publish to local registry
                       - file: copy to ~/.proto-lake/npm-packages
@@ -250,16 +251,16 @@ Environment variables:
   NPM_REGISTRY_TOKEN  Auth token for registry mode (falls back to REGISTRY_TOKEN)
 
 Examples:
-  # Default: skip JS publishing
+  # Default: npm link for local development
   bazel run //path/to:publish_to_npm
+
+  # Skip JS publishing
+  NPM_PUBLISH_MODE=skip bazel run //path/to:publish_to_npm
 
   # Workspace install to a JS/TS project
   NPM_PUBLISH_MODE=workspace JS_TARGETS=/path/to/app bazel run //path/to:publish_to_npm
 
-  # npm link for local development
-  NPM_PUBLISH_MODE=link bazel run //path/to:publish_to_npm
-
-  # Save to file system (legacy default)
+  # Save to file system
   NPM_PUBLISH_MODE=file bazel run //path/to:publish_to_npm
 
   # Publish to remote registry
